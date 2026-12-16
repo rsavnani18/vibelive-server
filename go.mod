@@ -1,6 +1,6 @@
 module github.com/rsavnani18/vibelive-server
 
-go 1.27.5
+go 1.27
 
 require (
 	cloud.google.com/go/firestore v1.29.2
