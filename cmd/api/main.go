@@ -98,6 +98,9 @@ func main() {
 		api.GET("/wallet/beans/ledger", handlers.GetBeansLedger)
 		api.POST("/wallet/beans/exchange", handlers.ExchangeBeans)
 
+		// Direct Messaging (Write-only on Go; reads & read-receipts happen directly via RTDB)
+		api.POST("/messages/send", handlers.SendDirectMessage)
+
 		// Media & Realtime Integrations
 		api.GET("/imagekit/auth", handlers.GetImageKitAuth)
 		api.POST("/zego/token", handlers.GetZegoToken)
