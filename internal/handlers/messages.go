@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/rsavnani18/vibelive-server/internal/config"
 	"github.com/rsavnani18/vibelive-server/internal/models"
+	"github.com/rsavnani18/vibelive-server/internal/notifications"
 	"google.golang.org/api/iterator"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -264,6 +265,15 @@ func SendDirectMessage(c *gin.Context) {
 		UnreadCount:   existingRecipientInbox.UnreadCount + 1,
 	}
 	_ = recipientInboxRef.Set(ctx, recipientInbox)
+
+	// Trigger non-blocking FCM push notification (Web + Android APK)
+	go notifications.SendNewMessage(
+		recipient.UID,
+		sender.UserID,
+		sender.Username,
+		sender.AvatarUrl,
+		cleanText,
+	)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": msgPayload,

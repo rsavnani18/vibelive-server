@@ -101,6 +101,10 @@ func main() {
 		// Direct Messaging (Write-only on Go; reads & read-receipts happen directly via RTDB)
 		api.POST("/messages/send", handlers.SendDirectMessage)
 
+		// Push Notifications (Reusable FCM Device Token Registry)
+		api.POST("/notifications/token", handlers.RegisterFCMToken)
+		api.DELETE("/notifications/token", handlers.UnregisterFCMToken)
+
 		// Media & Realtime Integrations
 		api.GET("/imagekit/auth", handlers.GetImageKitAuth)
 		api.POST("/zego/token", handlers.GetZegoToken)

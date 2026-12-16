@@ -9,6 +9,7 @@ import (
 	firebase "firebase.google.com/go/v4"
 	"firebase.google.com/go/v4/auth"
 	"firebase.google.com/go/v4/db"
+	"firebase.google.com/go/v4/messaging"
 	"google.golang.org/api/option"
 )
 
@@ -16,6 +17,7 @@ var (
 	FirebaseAuth      *auth.Client
 	FirestoreClient   *firestore.Client
 	RealtimeDBClient  *db.Client
+	FirebaseMessaging *messaging.Client
 )
 
 func InitFirebase() {
@@ -65,5 +67,13 @@ func InitFirebase() {
 		}
 	}
 
-	log.Println("Firebase (Auth, Firestore, RTDB) initialized")
+	// 4. Cloud Messaging (FCM)
+	msgClient, err := app.Messaging(ctx)
+	if err != nil {
+		log.Printf("Firebase Messaging init error: %v\n", err)
+	} else {
+		FirebaseMessaging = msgClient
+	}
+
+	log.Println("Firebase (Auth, Firestore, RTDB, FCM) initialized")
 }
