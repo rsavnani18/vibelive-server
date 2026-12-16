@@ -1,0 +1,115 @@
+package main
+
+import (
+	"log"
+	"os"
+	"strings"
+
+	"github.com/gin-contrib/cors"
+	"github.com/gin-gonic/gin"
+	"github.com/joho/godotenv"
+	"github.com/rsavnani18/vibelive-server/internal/config"
+	"github.com/rsavnani18/vibelive-server/internal/handlers"
+	"github.com/rsavnani18/vibelive-server/internal/middleware"
+)
+
+func securityHeadersMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("X-Frame-Options", "DENY")
+		c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
+		c.Next()
+	}
+}
+
+func main() {
+	_ = godotenv.Load()
+
+	// Initialize Firebase, ZegoCloud & ImageKit
+	config.InitFirebase()
+	config.InitZegoCloud()
+	config.InitImageKit()
+
+	r := gin.Default()
+	r.Use(securityHeadersMiddleware())
+
+	rawOrigins := os.Getenv("ALLOWED_ORIGINS")
+	if rawOrigins == "" {
+		rawOrigins = "http://localhost:5173,http://localhost:4173,http://localhost,https://localhost"
+	}
+
+	var allowedOrigins []string
+	for _, o := range strings.Split(rawOrigins, ",") {
+		if trimmed := strings.TrimSpace(o); trimmed != "" {
+			allowedOrigins = append(allowedOrigins, trimmed)
+		}
+	}
+
+	r.Use(cors.New(cors.Config{
+		AllowOrigins:     allowedOrigins,
+		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
+		AllowHeaders:     []string{"Origin", "Content-Type", "Authorization"},
+		AllowCredentials: true,
+	}))
+
+	// Public Health Check
+	r.GET("/health", handlers.HealthCheck)
+
+	// Public Auth Routes (IP Rate-Limited)
+	publicAuth := r.Group("/api/v1/auth")
+	{
+		publicAuth.POST("/mpin-login", handlers.MPINLogin)
+	}
+
+	// Protected API Routes (Requires Verified Firebase ID Token)
+	api := r.Group("/api/v1")
+	api.Use(middleware.FirebaseAuthMiddleware())
+	{
+		api.GET("/auth/session", handlers.VerifySession)
+		api.POST("/auth/sync", handlers.SyncUser)
+		api.POST("/user/complete-onboarding", handlers.CompleteOnboarding)
+		api.POST("/user/update-user-location", handlers.UpdateLocation)
+		api.POST("/user/location", handlers.UpdateLocation)
+
+		// Profile Settings & Mandatory Email-OTP MPIN Security
+		api.PATCH("/user/avatar", handlers.UpdateAvatar)
+		api.PATCH("/user/username", handlers.UpdateUsername)
+		api.PATCH("/user/bio", handlers.UpdateBio)
+		api.POST("/user/mpin/request-otp", handlers.RequestMPINOTP)
+		api.POST("/user/mpin/confirm", handlers.ConfirmMPINWithOTP)
+		api.PATCH("/user/mpin/toggle", handlers.ToggleMPIN)
+		api.GET("/user/levels", handlers.GetUserLevels)
+
+		// User Search, Public Profile, Block/Report & Paginated Social Lists
+		api.GET("/users/search", handlers.SearchUserByID)
+		api.GET("/users/profile/:userId", handlers.GetPublicUserProfile)
+		api.GET("/users/friends", handlers.GetFriendsList)
+		api.GET("/users/following", handlers.GetFollowingList)
+		api.GET("/users/followers", handlers.GetFollowersList)
+		api.GET("/users/blocked", handlers.GetBlockedUsersList)
+		api.POST("/users/:uid/follow", handlers.FollowUser)
+		api.DELETE("/users/:uid/follow", handlers.UnfollowUser)
+		api.POST("/users/:uid/block", handlers.BlockUser)
+		api.DELETE("/users/:uid/block", handlers.UnblockUser)
+		api.POST("/users/:uid/report", handlers.ReportUserSpam)
+
+		// Diamonds Wallet, Universal Ledger & Beans Fixed-Card Exchange
+		api.GET("/wallet/diamonds/ledger", handlers.GetDiamondsLedger)
+		api.GET("/wallet/beans/ledger", handlers.GetBeansLedger)
+		api.POST("/wallet/beans/exchange", handlers.ExchangeBeans)
+
+		// Media & Realtime Integrations
+		api.GET("/imagekit/auth", handlers.GetImageKitAuth)
+		api.POST("/zego/token", handlers.GetZegoToken)
+	}
+
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+
+	log.Printf("Server starting on port %s...", port)
+	if err := r.Run(":" + port); err != nil {
+		log.Fatal(err)
+	}
+}
