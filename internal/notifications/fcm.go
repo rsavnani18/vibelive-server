@@ -26,7 +26,7 @@ type PushPayload struct {
 	Title     string            // Notification title
 	Body      string            // Notification body
 	Route     string            // Deep-link path inside app e.g. "/messages?to=47785313"
-	ImageURL  string            // Optional avatar or banner image
+	ImageURL  string            // Optional HTTPS avatar or banner image
 	ChannelID string            // Android notification channel ID
 	Data      map[string]string // Extra metadata
 }
@@ -45,6 +45,7 @@ func HashToken(token string) string {
 // SendToUser sends a push notification to all active devices (Web + Android) of a single user
 func SendToUser(ctx context.Context, targetUID string, payload PushPayload) {
 	if config.FirestoreClient == nil || config.FirebaseMessaging == nil {
+		log.Printf("[FCM] skipped: Firestore or FirebaseMessaging not initialized")
 		return
 	}
 	uid := strings.TrimSpace(targetUID)
@@ -75,6 +76,7 @@ func SendToUser(ctx context.Context, targetUID string, payload PushPayload) {
 	}
 
 	if len(devices) == 0 {
+		log.Printf("[FCM] no registered tokens found for user %s", uid)
 		return
 	}
 
@@ -98,6 +100,14 @@ func isDeadTokenError(err error) bool {
 		strings.Contains(msg, "invalid-registration-token")
 }
 
+func sanitizeHTTPSImage(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if strings.HasPrefix(clean, "https://") {
+		return clean
+	}
+	return ""
+}
+
 func sendMulticastAndCleanup(ctx context.Context, ownerUID string, devices []storedTokenDoc, payload PushPayload) {
 	channelID := payload.ChannelID
 	if channelID == "" {
@@ -108,11 +118,16 @@ func sendMulticastAndCleanup(ctx context.Context, ownerUID string, devices []sto
 		route = "/home"
 	}
 
+	validImage := sanitizeHTTPSImage(payload.ImageURL)
+
 	dataMap := map[string]string{
 		"type":  payload.Type,
 		"route": route,
 		"title": payload.Title,
 		"body":  payload.Body,
+	}
+	if validImage != "" {
+		dataMap["image"] = validImage
 	}
 	for k, v := range payload.Data {
 		dataMap[k] = v
@@ -123,14 +138,23 @@ func sendMulticastAndCleanup(ctx context.Context, ownerUID string, devices []sto
 		tokens = append(tokens, d.token)
 	}
 
+	notif := &messaging.Notification{
+		Title: payload.Title,
+		Body:  payload.Body,
+	}
+	if validImage != "" {
+		notif.ImageURL = validImage
+	}
+
+	webIcon := DefaultWebAppIcon
+	if validImage != "" {
+		webIcon = validImage
+	}
+
 	msg := &messaging.MulticastMessage{
-		Tokens: tokens,
-		Notification: &messaging.Notification{
-			Title:    payload.Title,
-			Body:     payload.Body,
-			ImageURL: payload.ImageURL,
-		},
-		Data: dataMap,
+		Tokens:       tokens,
+		Notification: notif,
+		Data:         dataMap,
 		Android: &messaging.AndroidConfig{
 			Priority: "high",
 			Notification: &messaging.AndroidNotification{
@@ -142,15 +166,15 @@ func sendMulticastAndCleanup(ctx context.Context, ownerUID string, devices []sto
 			},
 		},
 		Webpush: &messaging.WebpushConfig{
+			Headers: map[string]string{
+				"Urgency": "high",
+			},
 			Notification: &messaging.WebpushNotification{
 				Title: payload.Title,
 				Body:  payload.Body,
-				Icon:  DefaultWebAppIcon,
+				Icon:  webIcon,
 				Badge: DefaultWebAppIcon,
 				Tag:   payload.Type,
-			},
-			FCMOptions: &messaging.WebpushFCMOptions{
-				Link: route,
 			},
 		},
 	}
@@ -161,12 +185,15 @@ func sendMulticastAndCleanup(ctx context.Context, ownerUID string, devices []sto
 		return
 	}
 
-	// Automatically prune expired or uninstalled device tokens
+	log.Printf("[FCM] sent to %s: success=%d failure=%d", ownerUID, batchResp.SuccessCount, batchResp.FailureCount)
+
+	// Log errors & prune expired or uninstalled device tokens
 	if batchResp.FailureCount > 0 {
 		for idx, resp := range batchResp.Responses {
 			if resp.Success || resp.Error == nil {
 				continue
 			}
+			log.Printf("[FCM] device error for %s: %v", ownerUID, resp.Error)
 			if isDeadTokenError(resp.Error) {
 				_, _ = config.FirestoreClient.Collection("users").
 					Doc(ownerUID).
