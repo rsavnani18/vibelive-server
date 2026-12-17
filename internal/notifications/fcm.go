@@ -23,10 +23,10 @@ const (
 
 type PushPayload struct {
 	Type      string            // "direct_message" | "follower_online" | "party_live" | "daily_reward" | "game_win"
-	Title     string            // Notification title
-	Body      string            // Notification body
+	Title     string            // Sender name or alert title
+	Body      string            // Preview lines
 	Route     string            // Deep-link path inside app e.g. "/messages?to=47785313"
-	ImageURL  string            // Optional HTTPS avatar or banner image
+	ImageURL  string            // Optional HTTPS avatar URL (right-side circular icon)
 	ChannelID string            // Android notification channel ID
 	Data      map[string]string // Extra metadata
 }
@@ -83,7 +83,7 @@ func SendToUser(ctx context.Context, targetUID string, payload PushPayload) {
 	sendMulticastAndCleanup(ctx, uid, devices, payload)
 }
 
-// SendToUsers broadcasts a push notification to multiple users (e.g., all followers)
+// SendToUsers broadcasts a push notification to multiple users
 func SendToUsers(ctx context.Context, targetUIDs []string, payload PushPayload) {
 	for _, uid := range targetUIDs {
 		SendToUser(ctx, uid, payload)
@@ -121,10 +121,11 @@ func sendMulticastAndCleanup(ctx context.Context, ownerUID string, devices []sto
 	validImage := sanitizeHTTPSImage(payload.ImageURL)
 
 	dataMap := map[string]string{
-		"type":  payload.Type,
-		"route": route,
-		"title": payload.Title,
-		"body":  payload.Body,
+		"type":      payload.Type,
+		"route":     route,
+		"title":     payload.Title,
+		"body":      payload.Body,
+		"channelId": channelID,
 	}
 	if validImage != "" {
 		dataMap["image"] = validImage
@@ -138,32 +139,19 @@ func sendMulticastAndCleanup(ctx context.Context, ownerUID string, devices []sto
 		tokens = append(tokens, d.token)
 	}
 
-	notif := &messaging.Notification{
-		Title: payload.Title,
-		Body:  payload.Body,
-	}
-	if validImage != "" {
-		notif.ImageURL = validImage
-	}
-
 	webIcon := DefaultWebAppIcon
 	if validImage != "" {
 		webIcon = validImage
 	}
 
+	// No top-level Notification so Android always routes to VibeLiveMessagingService
+	// (compact notification with left heart icon + right circular largeIcon avatar).
+	// Webpush keeps its own Notification payload for browsers.
 	msg := &messaging.MulticastMessage{
-		Tokens:       tokens,
-		Notification: notif,
-		Data:         dataMap,
+		Tokens: tokens,
+		Data:   dataMap,
 		Android: &messaging.AndroidConfig{
 			Priority: "high",
-			Notification: &messaging.AndroidNotification{
-				ChannelID: channelID,
-				Color:     "#ff2e93",
-				Icon:      "ic_stat_notification",
-				Sound:     "default",
-				Tag:       payload.Type,
-			},
 		},
 		Webpush: &messaging.WebpushConfig{
 			Headers: map[string]string{
@@ -187,7 +175,6 @@ func sendMulticastAndCleanup(ctx context.Context, ownerUID string, devices []sto
 
 	log.Printf("[FCM] sent to %s: success=%d failure=%d", ownerUID, batchResp.SuccessCount, batchResp.FailureCount)
 
-	// Log errors & prune expired or uninstalled device tokens
 	if batchResp.FailureCount > 0 {
 		for idx, resp := range batchResp.Responses {
 			if resp.Success || resp.Error == nil {
@@ -205,11 +192,7 @@ func sendMulticastAndCleanup(ctx context.Context, ownerUID string, devices []sto
 	}
 }
 
-// ============================================================================
-// REUSABLE FEATURE HELPERS (Phase 2 -> Phase 5)
-// ============================================================================
-
-// 1. Phase 2: Direct Message Notification
+// 1. Direct Message Notification
 func SendNewMessage(recipientUID, senderUserID, senderName, senderAvatar, previewText string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
@@ -232,7 +215,7 @@ func SendNewMessage(recipientUID, senderUserID, senderName, senderAvatar, previe
 	})
 }
 
-// 2. Future: Followed User Came Online
+// 2. Followed User Came Online
 func SendFollowerOnline(followerUIDs []string, hostUserID, hostName, hostAvatar string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -247,7 +230,7 @@ func SendFollowerOnline(followerUIDs []string, hostUserID, hostName, hostAvatar 
 	})
 }
 
-// 3. Future: Party Room Started
+// 3. Party Room Started
 func SendPartyRoomLive(followerUIDs []string, roomID, hostName, roomTitle, hostAvatar string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -267,7 +250,7 @@ func SendPartyRoomLive(followerUIDs []string, roomID, hostName, roomTitle, hostA
 	})
 }
 
-// 4. Future: 12:00 AM Daily Reward Claim Reminder
+// 4. Daily Reward Reminder
 func SendDailyRewardReminder(targetUIDs []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -281,7 +264,7 @@ func SendDailyRewardReminder(targetUIDs []string) {
 	})
 }
 
-// 5. Phase 5: Game Win Reward Notification
+// 5. Game Win Reward
 func SendGameWinReward(winnerUID, gameName string, rewardAmount int64, currencyLabel string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
