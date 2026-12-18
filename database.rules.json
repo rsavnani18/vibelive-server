@@ -1,0 +1,206 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "banned_users": {
+      ".read": false,
+      ".write": false
+    },
+    "presence": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid && root.child('banned_users').child(auth.uid).val() !== true",
+        ".write": "auth != null && auth.uid === $uid && root.child('banned_users').child(auth.uid).val() !== true",
+        ".validate": "newData.hasChildren(['isOnline', 'lastSeen'])",
+        "isOnline": {
+          ".validate": "newData.isBoolean()"
+        },
+        "lastSeen": {
+          ".validate": "newData.isNumber() && newData.val() === now"
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    },
+    "dm_inbox": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid && root.child('banned_users').child(auth.uid).val() !== true",
+        "$peerUid": {
+          "unreadCount": {
+            ".write": "auth != null && auth.uid === $uid && root.child('banned_users').child(auth.uid).val() !== true",
+            ".validate": "newData.isNumber() && newData.val() === 0 && data.exists()"
+          }
+        }
+      }
+    },
+    "dm_messages": {
+      "$chatId": {
+        ".read": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && ($chatId.beginsWith(auth.uid + '_') || $chatId.endsWith('_' + auth.uid))",
+        ".write": false
+      }
+    },
+    "party_rooms": {
+      "$roomId": {
+        ".read": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && (data.child('meta/isActive').val() === true || data.child('meta/ownerUid').val() === auth.uid)",
+        "meta": {
+          ".write": false
+        },
+        "profiles": {
+          ".write": false
+        },
+        "ownerStatus": {
+          ".write": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && root.child('party_rooms').child($roomId).child('meta/isActive').val() === true && root.child('party_rooms').child($roomId).child('meta/ownerUid').val() === auth.uid && newData.exists()",
+          ".validate": "newData.hasChildren(['online', 'lastSeen', 'offlineAt', 'sessionId'])",
+          "online": {
+            ".validate": "newData.isBoolean()"
+          },
+          "lastSeen": {
+            ".validate": "newData.isNumber() && newData.val() === now"
+          },
+          "offlineAt": {
+            ".validate": "newData.isNumber() && ((newData.parent().child('online').val() === true && newData.val() === 0) || (newData.parent().child('online').val() === false && newData.val() === now))"
+          },
+          "sessionId": {
+            ".validate": "newData.isString() && newData.val() === root.child('party_rooms').child($roomId).child('meta/sessionId').val()"
+          },
+          "$other": {
+            ".validate": false
+          }
+        },
+        "chat_rate": {
+          "$uid": {
+            ".write": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && auth.uid === $uid && root.child('party_rooms').child($roomId).child('meta/isActive').val() === true && newData.exists()",
+            ".validate": "newData.isNumber() && newData.val() === now && (!data.exists() || now - data.val() >= 800)"
+          }
+        },
+        "presence": {
+          "$uid": {
+            ".write": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && auth.uid === $uid && (!newData.exists() || (root.child('party_rooms').child($roomId).child('meta/isActive').val() === true && root.child('party_rooms').child($roomId).child('profiles').child($uid).child('sessionId').val() === root.child('party_rooms').child($roomId).child('meta/sessionId').val()))",
+            ".validate": "newData.hasChildren(['uid', 'userId', 'username', 'role', 'onlineAt'])",
+            "uid": {
+              ".validate": "newData.isString() && newData.val() === $uid"
+            },
+            "userId": {
+              ".validate": "newData.isString() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child($uid).child('userId').val()"
+            },
+            "username": {
+              ".validate": "newData.isString() && newData.val().length <= 100 && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child($uid).child('username').val()"
+            },
+            "avatarUrl": {
+              ".validate": "newData.isString() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child($uid).child('avatarUrl').val()"
+            },
+            "gender": {
+              ".validate": "newData.isString() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child($uid).child('gender').val()"
+            },
+            "richLevel": {
+              ".validate": "newData.isNumber() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child($uid).child('richLevel').val()"
+            },
+            "charmLevel": {
+              ".validate": "newData.isNumber() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child($uid).child('charmLevel').val()"
+            },
+            "role": {
+              ".validate": "newData.isString() && ((newData.val() === 'owner' && root.child('party_rooms').child($roomId).child('meta/ownerUid').val() === auth.uid) || (newData.val() === 'audience' && root.child('party_rooms').child($roomId).child('meta/ownerUid').val() !== auth.uid) || (newData.val() === 'speaker' && root.child('party_rooms').child($roomId).child('meta/ownerUid').val() !== auth.uid && newData.parent().parent().parent().child('user_seat').child($uid).exists()))"
+            },
+            "onlineAt": {
+              ".validate": "newData.isNumber() && (newData.val() === now || (data.exists() && newData.val() === data.val()))"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "chat": {
+          ".indexOn": ["createdAt"],
+          "$msgId": {
+            ".write": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && !data.exists() && newData.exists() && root.child('party_rooms').child($roomId).child('meta/isActive').val() === true && root.child('party_rooms').child($roomId).child('presence').child(auth.uid).exists() && root.child('party_rooms').child($roomId).child('profiles').child(auth.uid).child('sessionId').val() === root.child('party_rooms').child($roomId).child('meta/sessionId').val() && newData.child('senderUid').val() === auth.uid && newData.child('type').val() === 'text'",
+            ".validate": "newData.hasChildren(['type', 'sessionId', 'senderUid', 'senderUserId', 'senderName', 'senderRichLevel', 'text', 'createdAt']) && newData.parent().parent().child('chat_rate').child(auth.uid).val() === now",
+            "type": {
+              ".validate": "newData.isString() && newData.val() === 'text'"
+            },
+            "sessionId": {
+              ".validate": "newData.isString() && newData.val() === root.child('party_rooms').child($roomId).child('meta/sessionId').val()"
+            },
+            "senderUid": {
+              ".validate": "newData.isString() && newData.val() === auth.uid"
+            },
+            "senderUserId": {
+              ".validate": "newData.isString() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child(auth.uid).child('userId').val()"
+            },
+            "senderName": {
+              ".validate": "newData.isString() && newData.val().length <= 100 && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child(auth.uid).child('username').val()"
+            },
+            "senderRichLevel": {
+              ".validate": "newData.isNumber() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child(auth.uid).child('richLevel').val()"
+            },
+            "text": {
+              ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 220 && newData.val().matches(/^[^\\n\\r]*[^ \\t\\n\\r][^\\n\\r]*$/)"
+            },
+            "createdAt": {
+              ".validate": "newData.isNumber() && newData.val() === now"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "user_seat": {
+          "$uid": {
+            ".write": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && root.child('party_rooms').child($roomId).child('meta/isActive').val() === true && (auth.uid === $uid || root.child('party_rooms').child($roomId).child('meta/ownerUid').val() === auth.uid) && (newData.exists() || !data.exists() || newData.parent().parent().child('seats').child(data.val()).child('uid').val() !== $uid)",
+            ".validate": "newData.isString() && (newData.val().matches(/^seat_[2-9]$/) || (newData.val() === 'seat_1' && root.child('party_rooms').child($roomId).child('meta/ownerUid').val() === $uid)) && newData.parent().parent().child('seats').child(newData.val()).child('uid').val() === $uid && (!data.exists() || data.val() === newData.val() || newData.parent().parent().child('seats').child(data.val()).child('uid').val() !== $uid)"
+          }
+        },
+        "seats": {
+          "$seatKey": {
+            ".write": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && root.child('party_rooms').child($roomId).child('meta/isActive').val() === true && newData.exists() && ($seatKey.matches(/^seat_[1-6]$/) || (root.child('party_rooms').child($roomId).child('meta/seatLayout').val() === 9 && $seatKey.matches(/^seat_[7-9]$/))) && (root.child('party_rooms').child($roomId).child('meta/ownerUid').val() === auth.uid || ($seatKey !== 'seat_1' && (!newData.child('uid').exists() || (newData.child('uid').val() === auth.uid && root.child('party_rooms').child($roomId).child('presence').child(auth.uid).exists() && root.child('party_rooms').child($roomId).child('profiles').child(auth.uid).child('sessionId').val() === root.child('party_rooms').child($roomId).child('meta/sessionId').val())) && (((!data.exists() || !data.child('uid').exists()) && data.child('locked').val() !== true) || data.child('uid').val() === auth.uid)))",
+            ".validate": "newData.hasChildren(['seatNumber']) && (!data.child('giftCount').exists() || newData.child('giftCount').exists()) && (!data.child('locked').exists() || newData.child('locked').exists()) && (!newData.child('uid').exists() || (newData.hasChildren(['seatNumber', 'uid', 'userId', 'username', 'isOwner', 'muted', 'mutedByOwner', 'locked', 'joinedAt']) && newData.parent().parent().child('user_seat').child(newData.child('uid').val()).val() === $seatKey)) && (newData.child('uid').exists() || !data.child('uid').exists() || newData.parent().parent().child('user_seat').child(data.child('uid').val()).val() !== $seatKey)",
+            "seatNumber": {
+              ".validate": "newData.isNumber() && newData.val() >= 1 && newData.val() <= (root.child('party_rooms').child($roomId).child('meta/seatLayout').val() === 9 ? 9 : 6) && (($seatKey === 'seat_1' && newData.val() === 1) || ($seatKey === 'seat_2' && newData.val() === 2) || ($seatKey === 'seat_3' && newData.val() === 3) || ($seatKey === 'seat_4' && newData.val() === 4) || ($seatKey === 'seat_5' && newData.val() === 5) || ($seatKey === 'seat_6' && newData.val() === 6) || ($seatKey === 'seat_7' && newData.val() === 7) || ($seatKey === 'seat_8' && newData.val() === 8) || ($seatKey === 'seat_9' && newData.val() === 9))"
+            },
+            "uid": {
+              ".validate": "newData.isString() && ((data.exists() && data.val() === newData.val()) || ($seatKey === 'seat_1' ? newData.val() === root.child('party_rooms').child($roomId).child('meta/ownerUid').val() : (newData.val() === auth.uid && newData.val() !== root.child('party_rooms').child($roomId).child('meta/ownerUid').val())))"
+            },
+            "userId": {
+              ".validate": "newData.isString() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child(newData.parent().child('uid').val()).child('userId').val()"
+            },
+            "username": {
+              ".validate": "newData.isString() && newData.val().length <= 100 && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child(newData.parent().child('uid').val()).child('username').val()"
+            },
+            "avatarUrl": {
+              ".validate": "newData.isString() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child(newData.parent().child('uid').val()).child('avatarUrl').val()"
+            },
+            "gender": {
+              ".validate": "newData.isString() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child(newData.parent().child('uid').val()).child('gender').val()"
+            },
+            "richLevel": {
+              ".validate": "newData.isNumber() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child(newData.parent().child('uid').val()).child('richLevel').val()"
+            },
+            "charmLevel": {
+              ".validate": "newData.isNumber() && newData.val() === root.child('party_rooms').child($roomId).child('profiles').child(newData.parent().child('uid').val()).child('charmLevel').val()"
+            },
+            "isOwner": {
+              ".validate": "newData.isBoolean() && newData.val() === (newData.parent().child('uid').val() === root.child('party_rooms').child($roomId).child('meta/ownerUid').val())"
+            },
+            "mutedByOwner": {
+              ".validate": "newData.isBoolean() && (root.child('party_rooms').child($roomId).child('meta/ownerUid').val() === auth.uid || (data.parent().child('uid').val() === auth.uid && data.exists() && newData.val() === data.val()) || (data.parent().child('uid').val() !== auth.uid && newData.val() === false))"
+            },
+            "muted": {
+              ".validate": "newData.isBoolean() && (root.child('party_rooms').child($roomId).child('meta/ownerUid').val() === auth.uid || newData.parent().child('mutedByOwner').val() !== true || newData.val() === true)"
+            },
+            "locked": {
+              ".validate": "newData.isBoolean() && (root.child('party_rooms').child($roomId).child('meta/ownerUid').val() === auth.uid || (data.exists() && newData.val() === data.val()) || (!data.exists() && newData.val() === false))"
+            },
+            "giftCount": {
+              ".validate": "newData.isNumber() && newData.val() >= 0 && ((!data.exists() && newData.val() === 0) || (data.exists() && newData.val() === data.val()))"
+            },
+            "joinedAt": {
+              ".validate": "newData.isNumber() && ((data.exists() && data.parent().child('uid').val() === newData.parent().child('uid').val() && newData.val() === data.val()) || (data.parent().child('uid').val() !== newData.parent().child('uid').val() && newData.val() === now))"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        }
+      }
+    }
+  }
+}

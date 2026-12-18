@@ -5,14 +5,13 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
-	crand "crypto/rand"
+	"crypto/rand"
 	"crypto/sha1"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	mrand "math/rand"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,48 +22,41 @@ import (
 	"github.com/rsavnani18/vibelive-server/internal/models"
 )
 
-// GET /api/v1/imagekit/auth (Protected)
+// GET /api/v1/imagekit/auth (Protected - Active Non-Blocked Accounts Only)
 func GetImageKitAuth(c *gin.Context) {
-	uid := c.GetString("uid")
-	if uid == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
-		return
-	}
-
 	if !config.ImageKit.Configured {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ImageKit not configured"})
 		return
 	}
+	if config.FirestoreClient == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database service unavailable"})
+		return
+	}
 
-	snap, err := config.FirestoreClient.Collection("users").Doc(uid).Get(c.Request.Context())
-	if err == nil && snap.Exists() {
-		var user models.User
-		if err := snap.DataTo(&user); err == nil {
-			if user.IsBlocked || !user.IsActive {
-				c.JSON(http.StatusForbidden, gin.H{
-					"error":        suspendedSupportMessage,
-					"code":         "ACCOUNT_SUSPENDED",
-					"supportEmail": models.SupportEmail,
-				})
-				return
-			}
+	_, user, ok := loadActiveUserForSettings(c)
+	if !ok {
+		return
+	}
 
-			purpose := strings.ToLower(strings.TrimSpace(c.Query("purpose")))
-			if purpose == "avatar" {
-				now := time.Now().UTC()
-				if locked, nextAt, rem := checkCooldown(user.AvatarUpdatedAt, avatarCooldown, now); locked {
-					c.JSON(http.StatusTooManyRequests, gin.H{
-						"error":       fmt.Sprintf("You can change your avatar once every 24 hours. Try again in %s.", formatRemainingDuration(rem)),
-						"nextAllowed": nextAt.Format(time.RFC3339),
-					})
-					return
-				}
-			}
+	purpose := strings.ToLower(strings.TrimSpace(c.Query("purpose")))
+	folder := ""
+	switch purpose {
+	case "avatar":
+		now := time.Now().UTC()
+		if locked, nextAt, rem := checkCooldown(user.AvatarUpdatedAt, avatarCooldown, now); locked {
+			c.JSON(http.StatusTooManyRequests, gin.H{
+				"error":       fmt.Sprintf("You can change your avatar once every 24 hours. Try again in %s.", formatRemainingDuration(rem)),
+				"nextAllowed": nextAt.Format(time.RFC3339),
+			})
+			return
 		}
+		folder = "/vibelive/avatars"
+	case "party":
+		folder = models.PartyRoomImageKitFolder
 	}
 
 	tokenBytes := make([]byte, 16)
-	if _, err := crand.Read(tokenBytes); err != nil {
+	if _, err := rand.Read(tokenBytes); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate token"})
 		return
 	}
@@ -76,13 +68,18 @@ func GetImageKitAuth(c *gin.Context) {
 	mac.Write([]byte(token + expire))
 	signature := hex.EncodeToString(mac.Sum(nil))
 
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"token":       token,
 		"expire":      expire,
 		"signature":   signature,
 		"publicKey":   config.ImageKit.PublicKey,
 		"urlEndpoint": config.ImageKit.URLEndpoint,
-	})
+	}
+	if folder != "" {
+		resp["folder"] = folder
+	}
+
+	c.JSON(http.StatusOK, resp)
 }
 
 func generateZegoToken04(appID uint32, userID string, secret string, effectiveTimeInSeconds int64, payload string) (string, error) {
@@ -92,7 +89,12 @@ func generateZegoToken04(appID uint32, userID string, secret string, effectiveTi
 
 	now := time.Now().Unix()
 	expire := now + effectiveTimeInSeconds
-	nonce := mrand.New(mrand.NewSource(time.Now().UnixNano())).Int31()
+
+	var nonceBytes [4]byte
+	if _, err := rand.Read(nonceBytes[:]); err != nil {
+		return "", err
+	}
+	nonce := int32(binary.BigEndian.Uint32(nonceBytes[:]) & 0x7fffffff)
 
 	tokenInfo := map[string]interface{}{
 		"app_id":  appID,
@@ -109,7 +111,7 @@ func generateZegoToken04(appID uint32, userID string, secret string, effectiveTi
 	}
 
 	iv := make([]byte, 12)
-	if _, err := crand.Read(iv); err != nil {
+	if _, err := rand.Read(iv); err != nil {
 		return "", err
 	}
 
@@ -152,6 +154,7 @@ func GetZegoToken(c *gin.Context) {
 		RoomID string `json:"roomId"`
 	}
 	_ = c.ShouldBindJSON(&req)
+	roomID := strings.TrimSpace(req.RoomID)
 
 	token, err := generateZegoToken04(config.Zego.AppID, user.UID, config.Zego.ServerSecret, 7200, "")
 	if err != nil {
@@ -163,6 +166,6 @@ func GetZegoToken(c *gin.Context) {
 		"appId":  config.Zego.AppID,
 		"token":  token,
 		"userId": user.UID,
-		"roomId": req.RoomID,
+		"roomId": roomID,
 	})
 }

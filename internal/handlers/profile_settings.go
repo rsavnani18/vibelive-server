@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"html"
+	"log"
 	"math/big"
 	"net/http"
 	"net/smtp"
@@ -37,6 +39,26 @@ const (
 	otpMaxPerHour    = 5
 )
 
+type otpRequestOutcome int
+
+const (
+	otpReqNone otpRequestOutcome = iota
+	otpReqResendWait
+	otpReqHourlyLimit
+	otpReqReserved
+)
+
+type otpConfirmOutcome int
+
+const (
+	otpConfirmNone otpConfirmOutcome = iota
+	otpConfirmMissing
+	otpConfirmExpired
+	otpConfirmTooMany
+	otpConfirmWrong
+	otpConfirmSuccess
+)
+
 var sixDigitRegex = regexp.MustCompile(`^\d{6}$`)
 
 func checkCooldown(lastUpdated *time.Time, window time.Duration, now time.Time) (bool, time.Time, time.Duration) {
@@ -50,21 +72,16 @@ func checkCooldown(lastUpdated *time.Time, window time.Duration, now time.Time) 
 	return false, nextAllowed, 0
 }
 
-func getOTPSecretKey() []byte {
-	if secret := strings.TrimSpace(os.Getenv("OTP_HMAC_SECRET")); secret != "" {
-		return []byte(secret)
+func getOTPSecretKey() ([]byte, error) {
+	secret := strings.TrimSpace(os.Getenv("OTP_HMAC_SECRET"))
+	if len(secret) < 32 {
+		return nil, fmt.Errorf("OTP_HMAC_SECRET must be set and at least 32 characters")
 	}
-	if config.Zego.ServerSecret != "" {
-		return []byte(config.Zego.ServerSecret)
-	}
-	if config.ImageKit.PrivateKey != "" {
-		return []byte(config.ImageKit.PrivateKey)
-	}
-	return []byte("vibelive-otp-fallback-key")
+	return []byte(secret), nil
 }
 
-func hashOTP(uid, otp string) string {
-	mac := hmac.New(sha256.New, getOTPSecretKey())
+func hashOTPWithKey(key []byte, uid, otp string) string {
+	mac := hmac.New(sha256.New, key)
 	mac.Write([]byte(uid + ":" + otp))
 	return hex.EncodeToString(mac.Sum(nil))
 }
@@ -77,12 +94,22 @@ func generateSixDigitOTP() (string, error) {
 	return fmt.Sprintf("%06d", n.Int64()), nil
 }
 
+func isSMTPConfigured() bool {
+	fromEmail := strings.TrimSpace(os.Getenv("SMTP_EMAIL"))
+	appPassword := strings.ReplaceAll(strings.TrimSpace(os.Getenv("SMTP_APP_PASSWORD")), " ", "")
+	return fromEmail != "" && appPassword != "" && !strings.ContainsAny(fromEmail, "\r\n")
+}
+
 func sendGmailOTP(toEmail, username, otp string) error {
 	fromEmail := strings.TrimSpace(os.Getenv("SMTP_EMAIL"))
+	toEmail = strings.TrimSpace(toEmail)
 	appPassword := strings.ReplaceAll(strings.TrimSpace(os.Getenv("SMTP_APP_PASSWORD")), " ", "")
 
 	if fromEmail == "" || appPassword == "" {
 		return fmt.Errorf("email OTP service is not configured on server")
+	}
+	if strings.ContainsAny(fromEmail, "\r\n") || strings.ContainsAny(toEmail, "\r\n") {
+		return fmt.Errorf("invalid email header characters")
 	}
 
 	displayName := strings.TrimSpace(username)
@@ -359,40 +386,22 @@ func RequestMPINOTP(c *gin.Context) {
 		return
 	}
 
-	if strings.TrimSpace(user.Email) == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "No registered email found on your account"})
+	toEmail := strings.TrimSpace(user.Email)
+	if toEmail == "" || strings.ContainsAny(toEmail, "\r\n") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "No valid registered email found on your account"})
 		return
 	}
 
-	now := time.Now().UTC()
-	ctx := c.Request.Context()
-	secretRef := config.FirestoreClient.Collection("user_secrets").Doc(user.UID)
-	secretSnap, secretErr := secretRef.Get(ctx)
-	var secret models.UserSecret
-	if secretErr == nil && secretSnap.Exists() {
-		_ = secretSnap.DataTo(&secret)
-	}
-
-	// Enforce 60s resend cooldown to prevent spam
-	if secret.MPINOTPSentAt != nil && now.Sub(*secret.MPINOTPSentAt) < otpResendWait {
-		waitSec := int((otpResendWait - now.Sub(*secret.MPINOTPSentAt)).Seconds()) + 1
-		c.JSON(http.StatusTooManyRequests, gin.H{
-			"error": fmt.Sprintf("Please wait %d seconds before requesting another OTP.", waitSec),
-		})
+	otpKey, err := getOTPSecretKey()
+	if err != nil {
+		log.Printf("RequestMPINOTP config error: %v\n", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Verification service is temporarily unavailable."})
 		return
 	}
 
-	// Enforce max 5 OTP emails per hour per user
-	windowStart := now
-	hourlyCount := 0
-	if secret.MPINOTPWindowStart != nil && now.Sub(*secret.MPINOTPWindowStart) < time.Hour {
-		windowStart = *secret.MPINOTPWindowStart
-		hourlyCount = secret.MPINOTPHourlyCount
-	}
-	if hourlyCount >= otpMaxPerHour {
-		c.JSON(http.StatusTooManyRequests, gin.H{
-			"error": "Hourly OTP limit reached. Please try again after 1 hour.",
-		})
+	if !isSMTPConfigured() {
+		log.Println("RequestMPINOTP error: SMTP_EMAIL or SMTP_APP_PASSWORD missing/invalid")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Verification email service is temporarily unavailable."})
 		return
 	}
 
@@ -401,23 +410,150 @@ func RequestMPINOTP(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate verification code"})
 		return
 	}
+	otpHash := hashOTPWithKey(otpKey, user.UID, otp)
 
-	if err := sendGmailOTP(user.Email, user.Username, otp); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to send verification email. Please try again shortly."})
+	now := time.Now().UTC()
+	expiresAt := now.Add(otpTTL)
+	ctx := c.Request.Context()
+	secretRef := config.FirestoreClient.Collection("user_secrets").Doc(user.UID)
+
+	var (
+		outcome         otpRequestOutcome
+		waitSeconds     int
+		prevSentAt      *time.Time
+		prevWindowStart *time.Time
+		prevHourlyCount int
+	)
+
+	txErr := config.FirestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		outcome = otpReqNone
+		waitSeconds = 0
+		prevSentAt = nil
+		prevWindowStart = nil
+		prevHourlyCount = 0
+
+		secretSnap, err := tx.Get(secretRef)
+		secretExists := true
+		var secret models.UserSecret
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				secretExists = false
+			} else {
+				return err
+			}
+		} else if secretSnap.Exists() {
+			_ = secretSnap.DataTo(&secret)
+		} else {
+			secretExists = false
+		}
+
+		// Enforce 60s resend cooldown atomically before sending email
+		if secret.MPINOTPSentAt != nil && now.Sub(*secret.MPINOTPSentAt) < otpResendWait {
+			waitSeconds = int((otpResendWait - now.Sub(*secret.MPINOTPSentAt)).Seconds()) + 1
+			outcome = otpReqResendWait
+			return nil
+		}
+
+		// Enforce max 5 OTP emails per hour per user atomically
+		windowStart := now
+		hourlyCount := 0
+		if secret.MPINOTPWindowStart != nil && now.Sub(*secret.MPINOTPWindowStart) < time.Hour {
+			windowStart = *secret.MPINOTPWindowStart
+			hourlyCount = secret.MPINOTPHourlyCount
+		}
+		if hourlyCount >= otpMaxPerHour {
+			outcome = otpReqHourlyLimit
+			return nil
+		}
+
+		prevSentAt = secret.MPINOTPSentAt
+		prevWindowStart = secret.MPINOTPWindowStart
+		prevHourlyCount = secret.MPINOTPHourlyCount
+
+		if secretExists {
+			if err := tx.Update(secretRef, []firestore.Update{
+				{Path: "mpinOtpHash", Value: otpHash},
+				{Path: "mpinOtpExpiresAt", Value: expiresAt},
+				{Path: "mpinOtpAttempts", Value: 0},
+				{Path: "mpinOtpSentAt", Value: now},
+				{Path: "mpinOtpWindowStart", Value: windowStart},
+				{Path: "mpinOtpHourlyCount", Value: hourlyCount + 1},
+				{Path: "updatedAt", Value: now},
+			}); err != nil {
+				return err
+			}
+		} else {
+			if err := tx.Set(secretRef, map[string]interface{}{
+				"mpinOtpHash":        otpHash,
+				"mpinOtpExpiresAt":   expiresAt,
+				"mpinOtpAttempts":    0,
+				"mpinOtpSentAt":      now,
+				"mpinOtpWindowStart": windowStart,
+				"mpinOtpHourlyCount": hourlyCount + 1,
+				"updatedAt":          now,
+			}); err != nil {
+				return err
+			}
+		}
+
+		outcome = otpReqReserved
+		return nil
+	})
+	if txErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save verification state"})
 		return
 	}
 
-	expiresAt := now.Add(otpTTL)
-	if _, err := secretRef.Set(ctx, map[string]interface{}{
-		"mpinOtpHash":        hashOTP(user.UID, otp),
-		"mpinOtpExpiresAt":   expiresAt,
-		"mpinOtpAttempts":    0,
-		"mpinOtpSentAt":      now,
-		"mpinOtpWindowStart": windowStart,
-		"mpinOtpHourlyCount": hourlyCount + 1,
-		"updatedAt":          now,
-	}, firestore.MergeAll); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to save verification state"})
+	switch outcome {
+	case otpReqResendWait:
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error": fmt.Sprintf("Please wait %d seconds before requesting another OTP.", waitSeconds),
+		})
+		return
+	case otpReqHourlyLimit:
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error": "Hourly OTP limit reached. Please try again after 1 hour.",
+		})
+		return
+	case otpReqReserved:
+		// Proceed to send email outside transaction
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Unable to process OTP request"})
+		return
+	}
+
+	if err := sendGmailOTP(toEmail, user.Username, otp); err != nil {
+		log.Printf("sendGmailOTP error for uid=%s: %v\n", user.UID, err)
+		// Best-effort rollback only if no newer OTP request overwrote this slot
+		_ = config.FirestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+			curSnap, err := tx.Get(secretRef)
+			if err != nil || !curSnap.Exists() {
+				return nil
+			}
+			var cur models.UserSecret
+			if err := curSnap.DataTo(&cur); err != nil || cur.MPINOTPHash != otpHash {
+				return nil
+			}
+			rollback := []firestore.Update{
+				{Path: "mpinOtpHash", Value: firestore.Delete},
+				{Path: "mpinOtpExpiresAt", Value: firestore.Delete},
+				{Path: "mpinOtpAttempts", Value: 0},
+				{Path: "mpinOtpHourlyCount", Value: prevHourlyCount},
+				{Path: "updatedAt", Value: time.Now().UTC()},
+			}
+			if prevSentAt != nil {
+				rollback = append(rollback, firestore.Update{Path: "mpinOtpSentAt", Value: *prevSentAt})
+			} else {
+				rollback = append(rollback, firestore.Update{Path: "mpinOtpSentAt", Value: firestore.Delete})
+			}
+			if prevWindowStart != nil {
+				rollback = append(rollback, firestore.Update{Path: "mpinOtpWindowStart", Value: *prevWindowStart})
+			} else {
+				rollback = append(rollback, firestore.Update{Path: "mpinOtpWindowStart", Value: firestore.Delete})
+			}
+			return tx.Update(secretRef, rollback)
+		})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to send verification email. Please try again shortly."})
 		return
 	}
 
@@ -427,7 +563,7 @@ func RequestMPINOTP(c *gin.Context) {
 	})
 }
 
-// POST /api/v1/user/mpin/confirm (Protected - Verifies mandatory Email OTP & sets new 6-digit MPIN)
+// POST /api/v1/user/mpin/confirm (Protected - Atomically verifies Email OTP & sets new 6-digit MPIN)
 func ConfirmMPINWithOTP(c *gin.Context) {
 	docRef, user, ok := loadActiveUserForSettings(c)
 	if !ok {
@@ -455,85 +591,157 @@ func ConfirmMPINWithOTP(c *gin.Context) {
 		return
 	}
 
+	otpKey, err := getOTPSecretKey()
+	if err != nil {
+		log.Printf("ConfirmMPINWithOTP config error: %v\n", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Verification service is temporarily unavailable."})
+		return
+	}
+	expectedHash := hashOTPWithKey(otpKey, user.UID, otp)
+
 	now := time.Now().UTC()
 	ctx := c.Request.Context()
 	secretRef := config.FirestoreClient.Collection("user_secrets").Doc(user.UID)
-	secretSnap, err := secretRef.Get(ctx)
-	if err != nil || !secretSnap.Exists() {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Please request an email verification code first"})
-		return
-	}
 
-	var secret models.UserSecret
-	if err := secretSnap.DataTo(&secret); err != nil || secret.MPINOTPHash == "" || secret.MPINOTPExpiresAt == nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Please request an email verification code first"})
-		return
-	}
+	var outcome otpConfirmOutcome
 
-	if now.After(*secret.MPINOTPExpiresAt) {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Verification code has expired. Please request a new one."})
-		return
-	}
+	txErr := config.FirestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		outcome = otpConfirmNone
 
-	if secret.MPINOTPAttempts >= 5 {
-		_, _ = secretRef.Set(ctx, map[string]interface{}{
-			"mpinOtpHash":      firestore.Delete,
-			"mpinOtpExpiresAt": firestore.Delete,
-			"mpinOtpAttempts":  0,
-			"updatedAt":        now,
-		}, firestore.MergeAll)
-		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many wrong OTP attempts. Please request a new code."})
-		return
-	}
+		secretSnap, err := tx.Get(secretRef)
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				outcome = otpConfirmMissing
+				return nil
+			}
+			return err
+		}
+		if !secretSnap.Exists() {
+			outcome = otpConfirmMissing
+			return nil
+		}
 
-	expectedHash := hashOTP(user.UID, otp)
-	if subtle.ConstantTimeCompare([]byte(expectedHash), []byte(secret.MPINOTPHash)) != 1 {
-		_, _ = secretRef.Set(ctx, map[string]interface{}{
-			"mpinOtpAttempts": secret.MPINOTPAttempts + 1,
-			"updatedAt":       now,
-		}, firestore.MergeAll)
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Incorrect verification code"})
-		return
-	}
+		var secret models.UserSecret
+		if err := secretSnap.DataTo(&secret); err != nil || secret.MPINOTPHash == "" || secret.MPINOTPExpiresAt == nil {
+			outcome = otpConfirmMissing
+			return nil
+		}
 
-	hashedPIN, err := bcrypt.GenerateFromPassword([]byte(mpin), bcrypt.DefaultCost)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to secure MPIN"})
-		return
-	}
+		if now.After(*secret.MPINOTPExpiresAt) {
+			if err := tx.Update(secretRef, []firestore.Update{
+				{Path: "mpinOtpHash", Value: firestore.Delete},
+				{Path: "mpinOtpExpiresAt", Value: firestore.Delete},
+				{Path: "mpinOtpAttempts", Value: 0},
+				{Path: "updatedAt", Value: now},
+			}); err != nil {
+				return err
+			}
+			outcome = otpConfirmExpired
+			return nil
+		}
 
-	// Save new MPIN hash, invalidate single-use OTP, and reset login lockout counters
-	if _, err := secretRef.Set(ctx, map[string]interface{}{
-		"mpinHash":           string(hashedPIN),
-		"failedMpinAttempts": 0,
-		"mpinLockStage":      0,
-		"mpinLockedUntil":    firestore.Delete,
-		"mpinOtpHash":        firestore.Delete,
-		"mpinOtpExpiresAt":   firestore.Delete,
-		"mpinOtpAttempts":    0,
-		"updatedAt":          now,
-	}, firestore.MergeAll); err != nil {
+		if secret.MPINOTPAttempts >= 5 {
+			if err := tx.Update(secretRef, []firestore.Update{
+				{Path: "mpinOtpHash", Value: firestore.Delete},
+				{Path: "mpinOtpExpiresAt", Value: firestore.Delete},
+				{Path: "mpinOtpAttempts", Value: 0},
+				{Path: "updatedAt", Value: now},
+			}); err != nil {
+				return err
+			}
+			outcome = otpConfirmTooMany
+			return nil
+		}
+
+		if subtle.ConstantTimeCompare([]byte(expectedHash), []byte(secret.MPINOTPHash)) != 1 {
+			nextAttempts := secret.MPINOTPAttempts + 1
+			if nextAttempts >= 5 {
+				if err := tx.Update(secretRef, []firestore.Update{
+					{Path: "mpinOtpHash", Value: firestore.Delete},
+					{Path: "mpinOtpExpiresAt", Value: firestore.Delete},
+					{Path: "mpinOtpAttempts", Value: 0},
+					{Path: "updatedAt", Value: now},
+				}); err != nil {
+					return err
+				}
+				outcome = otpConfirmTooMany
+			} else {
+				if err := tx.Update(secretRef, []firestore.Update{
+					{Path: "mpinOtpAttempts", Value: nextAttempts},
+					{Path: "updatedAt", Value: now},
+				}); err != nil {
+					return err
+				}
+				outcome = otpConfirmWrong
+			}
+			// Return nil so Firestore commits attempt increment / invalidation
+			return nil
+		}
+
+		hashedPIN, err := bcrypt.GenerateFromPassword([]byte(mpin), bcrypt.DefaultCost)
+		if err != nil {
+			return err
+		}
+
+		// Atomically save new MPIN hash, invalidate single-use OTP, and reset all lockout counters
+		if err := tx.Update(secretRef, []firestore.Update{
+			{Path: "mpinHash", Value: string(hashedPIN)},
+			{Path: "failedMpinAttempts", Value: 0},
+			{Path: "mpinLockStage", Value: 0},
+			{Path: "mpinLockedUntil", Value: firestore.Delete},
+			{Path: "mpinLastFailedAt", Value: firestore.Delete},
+			{Path: "mpinIpFailures", Value: firestore.Delete},
+			{Path: "mpinOtpHash", Value: firestore.Delete},
+			{Path: "mpinOtpExpiresAt", Value: firestore.Delete},
+			{Path: "mpinOtpAttempts", Value: 0},
+			{Path: "updatedAt", Value: now},
+		}); err != nil {
+			return err
+		}
+
+		if err := tx.Update(docRef, []firestore.Update{
+			{Path: "hasMpin", Value: true},
+			{Path: "mpinEnabled", Value: true},
+			{Path: "mpinUpdatedAt", Value: now},
+			{Path: "mpinHash", Value: firestore.Delete},
+			{Path: "updatedAt", Value: now},
+		}); err != nil {
+			return err
+		}
+
+		outcome = otpConfirmSuccess
+		return nil
+	})
+	if txErr != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to store MPIN"})
 		return
 	}
 
-	if _, err := docRef.Update(ctx, []firestore.Update{
-		{Path: "hasMpin", Value: true},
-		{Path: "mpinEnabled", Value: true},
-		{Path: "mpinUpdatedAt", Value: now},
-		{Path: "mpinHash", Value: firestore.Delete},
-		{Path: "updatedAt", Value: now},
-	}); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to activate MPIN"})
+	switch outcome {
+	case otpConfirmMissing:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Please request an email verification code first"})
+		return
+	case otpConfirmExpired:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Verification code has expired. Please request a new one."})
+		return
+	case otpConfirmTooMany:
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "Too many wrong OTP attempts. Please request a new code."})
+		return
+	case otpConfirmWrong:
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Incorrect verification code"})
+		return
+	case otpConfirmSuccess:
+		c.JSON(http.StatusOK, gin.H{
+			"message":       "Security PIN updated successfully",
+			"hasMpin":       true,
+			"mpinEnabled":   true,
+			"mpinUpdatedAt": now,
+		})
+		return
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify OTP"})
 		return
 	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"message":       "Security PIN updated successfully",
-		"hasMpin":       true,
-		"mpinEnabled":   true,
-		"mpinUpdatedAt": now,
-	})
 }
 
 // PATCH /api/v1/user/mpin/toggle (Protected - Enable or Disable MPIN login)

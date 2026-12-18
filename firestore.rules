@@ -1,0 +1,86 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isActiveUser() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isBlocked == false
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isActive == true;
+    }
+
+    function isActiveOwner(uid) {
+      return isOwner(uid) && isActiveUser();
+    }
+
+    // 1. Users Collection: Sirf verified, active, unblocked owner apna doc aur subcollections read kar sakta hai
+    // Sabhi writes strictly Go Backend se honge
+    match /users/{uid} {
+      allow get: if isOwner(uid)
+        && resource.data.isBlocked == false
+        && resource.data.isActive == true;
+
+      allow list, create, update, delete: if false;
+
+      match /friends/{friendUid} {
+        allow read: if isActiveOwner(uid);
+        allow write: if false;
+      }
+
+      match /following/{targetUid} {
+        allow read: if isActiveOwner(uid);
+        allow write: if false;
+      }
+
+      match /followers/{followerUid} {
+        allow read: if isActiveOwner(uid);
+        allow write: if false;
+      }
+
+      match /blocked/{blockedUid} {
+        allow read: if isActiveOwner(uid);
+        allow write: if false;
+      }
+
+      match /transactions/{txId} {
+        allow read: if isActiveOwner(uid);
+        allow write: if false;
+      }
+
+      match /received_gifts/{giftId} {
+        allow read: if isActiveOwner(uid);
+        allow write: if false;
+      }
+    }
+
+    // 2. Private Secrets (mpinHash, OTP hashes, lockout counters): Zero client access
+    match /user_secrets/{uid} {
+      allow read, write: if false;
+    }
+
+    // 3. Party Rooms: Sabhi writes strictly Go Backend se honge
+    // Active users active rooms list kar sakte hain aur active/apna/not-yet-created room doc get kar sakte hain
+    match /party_rooms/{roomId} {
+      allow get: if isActiveUser()
+        && (resource == null || resource.data.isActive == true || resource.data.ownerUid == request.auth.uid);
+
+      allow list: if isActiveUser()
+        && resource.data.isActive == true;
+
+      allow create, update, delete: if false;
+    }
+
+    // 4. Default Deny Everything Else
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

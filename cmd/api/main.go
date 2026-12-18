@@ -33,6 +33,32 @@ func main() {
 	r := gin.Default()
 	r.Use(securityHeadersMiddleware())
 
+	// Trusted proxy configuration to prevent spoofed X-Forwarded-For IP rate-limit bypass
+	rawProxies := strings.TrimSpace(os.Getenv("TRUSTED_PROXIES"))
+	if rawProxies == "" {
+		if err := r.SetTrustedProxies(nil); err != nil {
+			log.Fatalf("Failed to disable untrusted proxies: %v", err)
+		}
+	} else {
+		var proxies []string
+		for _, p := range strings.Split(rawProxies, ",") {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				proxies = append(proxies, trimmed)
+			}
+		}
+		if err := r.SetTrustedProxies(proxies); err != nil {
+			log.Fatalf("Invalid TRUSTED_PROXIES configuration: %v", err)
+		}
+	}
+
+	trustedIPHeader := strings.TrimSpace(os.Getenv("TRUSTED_IP_HEADER"))
+	if trustedIPHeader == "" && os.Getenv("VERCEL") == "1" {
+		trustedIPHeader = "X-Real-IP"
+	}
+	if trustedIPHeader != "" {
+		r.TrustedPlatform = trustedIPHeader
+	}
+
 	rawOrigins := os.Getenv("ALLOWED_ORIGINS")
 	if rawOrigins == "" {
 		rawOrigins = "http://localhost:5173,http://localhost:4173,http://localhost,https://localhost"
@@ -97,6 +123,16 @@ func main() {
 		api.GET("/wallet/diamonds/ledger", handlers.GetDiamondsLedger)
 		api.GET("/wallet/beans/ledger", handlers.GetBeansLedger)
 		api.POST("/wallet/beans/exchange", handlers.ExchangeBeans)
+
+		// Party Rooms (Serverless-safe lifecycle, Zego token, profile snapshot, nearby sorting)
+		api.POST("/party/draft", handlers.SavePartyDraft)
+		api.POST("/party/start", handlers.StartPartyRoom)
+		api.POST("/party/token", handlers.GetPartyToken)
+		api.POST("/party/end", handlers.EndPartyRoom)
+		api.POST("/party/heartbeat", handlers.PartyHeartbeat)
+		api.POST("/party/verify-or-close", handlers.VerifyOrClosePartyRoom)
+		api.POST("/party/rotate-zego", handlers.RotatePartyZego)
+		api.GET("/party/nearby", handlers.GetNearbyPartyRooms)
 
 		// Direct Messaging (Write-only on Go; reads & read-receipts happen directly via RTDB)
 		api.POST("/messages/send", handlers.SendDirectMessage)

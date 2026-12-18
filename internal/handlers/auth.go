@@ -2,7 +2,10 @@ package handlers
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -24,42 +27,193 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const (
+	genericMPINError       = "Invalid User ID or MPIN. If you haven't set or enabled MPIN, please sign in with Google."
+	genericMPINLockedError = "Too many failed attempts. Please try again later, or sign in with Google."
+	mpinQuietResetWindow   = 24 * time.Hour
+	mpinMaxIPTracked       = 25
+)
+
+type mpinOutcome int
+
+const (
+	mpinOutcomeNone mpinOutcome = iota
+	mpinOutcomeGenericFail
+	mpinOutcomeInvalid
+	mpinOutcomeLocked
+	mpinOutcomeSuspended
+	mpinOutcomeSuccess
+)
+
 type ipRateEntry struct {
 	count       int
 	windowStart time.Time
 }
 
+type mpinIPFailureState struct {
+	count        int64
+	stage        int64
+	lockedUntil  *time.Time
+	lastFailedAt *time.Time
+}
+
 var (
-	mpinIPMu      sync.Mutex
-	mpinIPTracker = make(map[string]ipRateEntry)
+	mpinIPMu        sync.Mutex
+	mpinIPTracker   = make(map[string]ipRateEntry)
+	mpinPairTracker = make(map[string]ipRateEntry)
+
+	dummyMPINOnce sync.Once
+	dummyMPINHash []byte
 )
 
-func allowMPINLoginIP(ip string, now time.Time) bool {
-	if ip == "" {
+func allowRateEntry(tracker map[string]ipRateEntry, key string, limit int, now time.Time) bool {
+	if key == "" {
 		return true
 	}
 	mpinIPMu.Lock()
 	defer mpinIPMu.Unlock()
 
-	if len(mpinIPTracker) > 5000 {
-		for k, v := range mpinIPTracker {
+	if len(tracker) > 5000 {
+		for k, v := range tracker {
 			if now.Sub(v.windowStart) > 2*time.Minute {
-				delete(mpinIPTracker, k)
+				delete(tracker, k)
 			}
 		}
 	}
 
-	entry, exists := mpinIPTracker[ip]
+	entry, exists := tracker[key]
 	if !exists || now.Sub(entry.windowStart) >= time.Minute {
-		mpinIPTracker[ip] = ipRateEntry{count: 1, windowStart: now}
+		tracker[key] = ipRateEntry{count: 1, windowStart: now}
 		return true
 	}
-	if entry.count >= 15 {
+	if entry.count >= limit {
 		return false
 	}
 	entry.count++
-	mpinIPTracker[ip] = entry
+	tracker[key] = entry
 	return true
+}
+
+func allowMPINLoginIP(ip string, now time.Time) bool {
+	return allowRateEntry(mpinIPTracker, ip, 15, now)
+}
+
+func allowMPINLoginPair(ipHash, userID string, now time.Time) bool {
+	if ipHash == "" || userID == "" {
+		return true
+	}
+	return allowRateEntry(mpinPairTracker, ipHash+":"+userID, 5, now)
+}
+
+func hashClientIP(ip string) string {
+	cleaned := strings.TrimSpace(ip)
+	if cleaned == "" {
+		return "unknown"
+	}
+	if key, err := getOTPSecretKey(); err == nil {
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte("mpin-ip:" + cleaned))
+		return hex.EncodeToString(mac.Sum(nil))[:16]
+	}
+	sum := sha256.Sum256([]byte("vibelive-mpin-ip:" + cleaned))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func runDummyMPINCheck(mpin string) {
+	dummyMPINOnce.Do(func() {
+		hash, err := bcrypt.GenerateFromPassword([]byte("000000"), bcrypt.DefaultCost)
+		if err == nil {
+			dummyMPINHash = hash
+		}
+	})
+	if len(dummyMPINHash) > 0 {
+		_ = bcrypt.CompareHashAndPassword(dummyMPINHash, []byte(mpin))
+	}
+}
+
+func asInt64(v interface{}) int64 {
+	switch n := v.(type) {
+	case int64:
+		return n
+	case int:
+		return int64(n)
+	case float64:
+		return int64(n)
+	default:
+		return 0
+	}
+}
+
+func asTimePtr(v interface{}) *time.Time {
+	if t, ok := v.(time.Time); ok && !t.IsZero() {
+		utc := t.UTC()
+		return &utc
+	}
+	return nil
+}
+
+func parseMPINIPFailures(raw map[string]interface{}, now time.Time) map[string]mpinIPFailureState {
+	result := make(map[string]mpinIPFailureState)
+	rawMap, ok := raw["mpinIpFailures"].(map[string]interface{})
+	if !ok {
+		return result
+	}
+	for k, entry := range rawMap {
+		m, ok := entry.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		st := mpinIPFailureState{
+			count:        asInt64(m["count"]),
+			stage:        asInt64(m["stage"]),
+			lockedUntil:  asTimePtr(m["lockedUntil"]),
+			lastFailedAt: asTimePtr(m["lastFailedAt"]),
+		}
+		if st.lockedUntil != nil && now.After(*st.lockedUntil) {
+			st.lockedUntil = nil
+		}
+		if st.lockedUntil == nil && (st.lastFailedAt == nil || now.Sub(*st.lastFailedAt) > mpinQuietResetWindow) {
+			continue
+		}
+		result[k] = st
+	}
+	return result
+}
+
+func serializeMPINIPFailures(states map[string]mpinIPFailureState) map[string]interface{} {
+	for len(states) > mpinMaxIPTracked {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, st := range states {
+			t := time.Time{}
+			if st.lastFailedAt != nil {
+				t = *st.lastFailedAt
+			}
+			if first || t.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = t
+				first = false
+			}
+		}
+		delete(states, oldestKey)
+	}
+
+	out := make(map[string]interface{}, len(states))
+	for k, st := range states {
+		m := map[string]interface{}{
+			"count": st.count,
+			"stage": st.stage,
+		}
+		if st.lockedUntil != nil {
+			m["lockedUntil"] = *st.lockedUntil
+		}
+		if st.lastFailedAt != nil {
+			m["lastFailedAt"] = *st.lastFailedAt
+		}
+		out[k] = m
+	}
+	return out
 }
 
 func generateUniqueUserID(ctx context.Context) (string, error) {
@@ -312,10 +466,11 @@ func SyncUser(c *gin.Context) {
 	})
 }
 
-// POST /api/v1/auth/mpin-login (Public - IP Rate-Limited + Per-Account Lockout)
+// POST /api/v1/auth/mpin-login (Public - IP + Per-Account Anti-Enumeration & Transactional Lockout)
 func MPINLogin(c *gin.Context) {
 	now := time.Now().UTC()
-	if !allowMPINLoginIP(c.ClientIP(), now) {
+	clientIP := c.ClientIP()
+	if !allowMPINLoginIP(clientIP, now) {
 		c.JSON(http.StatusTooManyRequests, gin.H{
 			"error": "Too many login attempts from your network. Please wait a minute and try again.",
 		})
@@ -340,11 +495,20 @@ func MPINLogin(c *gin.Context) {
 		return
 	}
 
+	ipHash := hashClientIP(clientIP)
+	if !allowMPINLoginPair(ipHash, userID, now) {
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error": genericMPINLockedError,
+		})
+		return
+	}
+
 	ctx := c.Request.Context()
 	iter := config.FirestoreClient.Collection("users").Where("userId", "==", userID).Limit(1).Documents(ctx)
-	docSnap, err := iter.Next()
+	initialSnap, err := iter.Next()
 	if err == iterator.Done {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Invalid User ID or MPIN"})
+		runDummyMPINCheck(mpin)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": genericMPINError})
 		return
 	}
 	if err != nil {
@@ -352,148 +516,290 @@ func MPINLogin(c *gin.Context) {
 		return
 	}
 
-	var user models.User
-	if err := docSnap.DataTo(&user); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read user"})
+	userRef := initialSnap.Ref
+	secretRef := config.FirestoreClient.Collection("user_secrets").Doc(userRef.ID)
+
+	var (
+		outcome    mpinOutcome
+		loggedUser models.User
+	)
+
+	txErr := config.FirestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		outcome = mpinOutcomeNone
+		loggedUser = models.User{}
+
+		userSnap, err := tx.Get(userRef)
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				outcome = mpinOutcomeGenericFail
+				return nil
+			}
+			return err
+		}
+
+		var user models.User
+		if err := userSnap.DataTo(&user); err != nil {
+			return err
+		}
+
+		rawUser := userSnap.Data()
+		mpinEnabled := user.MPINEnabled
+		if _, hasFlag := rawUser["mpinEnabled"]; !hasFlag && user.HasMPIN {
+			mpinEnabled = true
+		}
+		if !user.HasMPIN || !mpinEnabled {
+			outcome = mpinOutcomeGenericFail
+			return nil
+		}
+
+		secretSnap, err := tx.Get(secretRef)
+		secretExists := true
+		var secret models.UserSecret
+		rawSecret := map[string]interface{}{}
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				secretExists = false
+			} else {
+				return err
+			}
+		} else if secretSnap.Exists() {
+			rawSecret = secretSnap.Data()
+			_ = secretSnap.DataTo(&secret)
+		} else {
+			secretExists = false
+		}
+
+		storedHash := secret.MPINHash
+		fromLegacy := false
+		if storedHash == "" && user.MPINHash != "" {
+			storedHash = user.MPINHash
+			fromLegacy = true
+		}
+		if storedHash == "" {
+			outcome = mpinOutcomeGenericFail
+			return nil
+		}
+
+		ipStates := parseMPINIPFailures(rawSecret, now)
+		ipState := ipStates[ipHash]
+		if ipState.lockedUntil != nil && now.Before(*ipState.lockedUntil) {
+			outcome = mpinOutcomeLocked
+			return nil
+		}
+		if secret.MPINLockedUntil != nil && now.Before(*secret.MPINLockedUntil) {
+			outcome = mpinOutcomeLocked
+			return nil
+		}
+
+		if err := bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(mpin)); err != nil {
+			triggeredLock := false
+
+			// 1. Per-(Account + IP hash) progressive cooldown (prevents single-IP lockout DoS)
+			if ipState.lastFailedAt != nil && now.Sub(*ipState.lastFailedAt) > mpinQuietResetWindow {
+				ipState.count = 0
+				ipState.stage = 0
+			}
+			ipState.count++
+			ipState.lastFailedAt = &now
+			ipState.lockedUntil = nil
+			if ipState.stage == 0 && ipState.count >= 5 {
+				t := now.Add(15 * time.Minute)
+				ipState.lockedUntil = &t
+				ipState.stage = 1
+				triggeredLock = true
+			} else if ipState.stage == 1 && ipState.count >= 8 {
+				t := now.Add(30 * time.Minute)
+				ipState.lockedUntil = &t
+				ipState.stage = 2
+				triggeredLock = true
+			} else if ipState.stage >= 2 && (ipState.count-8) > 0 && (ipState.count-8)%2 == 0 {
+				t := now.Add(1 * time.Hour)
+				ipState.lockedUntil = &t
+				ipState.stage = 3
+				triggeredLock = true
+			}
+			ipStates[ipHash] = ipState
+
+			// 2. Global per-account cap (prevents distributed multi-IP brute force on 6-digit PIN)
+			globalAttempts := secret.FailedMPINAttempts
+			globalStage := secret.MPINLockStage
+			lastGlobal := asTimePtr(rawSecret["mpinLastFailedAt"])
+			if lastGlobal != nil && now.Sub(*lastGlobal) > mpinQuietResetWindow {
+				globalAttempts = 0
+				globalStage = 0
+			}
+			globalAttempts++
+			var globalLockedUntil *time.Time
+			if globalStage == 0 && globalAttempts >= 12 {
+				t := now.Add(15 * time.Minute)
+				globalLockedUntil = &t
+				globalStage = 1
+				triggeredLock = true
+			} else if globalStage == 1 && globalAttempts >= 20 {
+				t := now.Add(30 * time.Minute)
+				globalLockedUntil = &t
+				globalStage = 2
+				triggeredLock = true
+			} else if globalStage >= 2 && (globalAttempts-20) > 0 && (globalAttempts-20)%6 == 0 {
+				t := now.Add(1 * time.Hour)
+				globalLockedUntil = &t
+				globalStage = 3
+				triggeredLock = true
+			}
+
+			serializedIPs := serializeMPINIPFailures(ipStates)
+			if secretExists {
+				updates := []firestore.Update{
+					{Path: "failedMpinAttempts", Value: globalAttempts},
+					{Path: "mpinLockStage", Value: globalStage},
+					{Path: "mpinLastFailedAt", Value: now},
+					{Path: "mpinIpFailures", Value: serializedIPs},
+					{Path: "updatedAt", Value: now},
+				}
+				if globalLockedUntil != nil {
+					updates = append(updates, firestore.Update{Path: "mpinLockedUntil", Value: *globalLockedUntil})
+				} else {
+					updates = append(updates, firestore.Update{Path: "mpinLockedUntil", Value: firestore.Delete})
+				}
+				if err := tx.Update(secretRef, updates); err != nil {
+					return err
+				}
+			} else {
+				newSecret := map[string]interface{}{
+					"failedMpinAttempts": globalAttempts,
+					"mpinLockStage":      globalStage,
+					"mpinLastFailedAt":   now,
+					"mpinIpFailures":     serializedIPs,
+					"updatedAt":          now,
+				}
+				if globalLockedUntil != nil {
+					newSecret["mpinLockedUntil"] = *globalLockedUntil
+				}
+				if err := tx.Set(secretRef, newSecret); err != nil {
+					return err
+				}
+			}
+
+			if triggeredLock {
+				outcome = mpinOutcomeLocked
+			} else {
+				outcome = mpinOutcomeInvalid
+			}
+			// Return nil so Firestore commits failure counters
+			return nil
+		}
+
+		// Valid MPIN: reset global counters + this IP's entry; migrate legacy hash if present
+		_, hasIPFailure := ipStates[ipHash]
+		_, hadRawIPMap := rawSecret["mpinIpFailures"]
+		_, hasLastFailed := rawSecret["mpinLastFailedAt"]
+		delete(ipStates, ipHash)
+
+		shouldClean := fromLegacy ||
+			secret.FailedMPINAttempts > 0 ||
+			secret.MPINLockStage > 0 ||
+			secret.MPINLockedUntil != nil ||
+			hasIPFailure ||
+			hasLastFailed ||
+			(hadRawIPMap && len(ipStates) == 0)
+
+		if shouldClean {
+			if secretExists {
+				updates := []firestore.Update{
+					{Path: "failedMpinAttempts", Value: 0},
+					{Path: "mpinLockStage", Value: 0},
+					{Path: "mpinLockedUntil", Value: firestore.Delete},
+					{Path: "mpinLastFailedAt", Value: firestore.Delete},
+					{Path: "updatedAt", Value: now},
+				}
+				if fromLegacy {
+					updates = append(updates, firestore.Update{Path: "mpinHash", Value: storedHash})
+				}
+				if len(ipStates) == 0 {
+					updates = append(updates, firestore.Update{Path: "mpinIpFailures", Value: firestore.Delete})
+				} else {
+					updates = append(updates, firestore.Update{Path: "mpinIpFailures", Value: serializeMPINIPFailures(ipStates)})
+				}
+				if err := tx.Update(secretRef, updates); err != nil {
+					return err
+				}
+			} else {
+				if err := tx.Set(secretRef, map[string]interface{}{
+					"mpinHash":           storedHash,
+					"failedMpinAttempts": 0,
+					"mpinLockStage":      0,
+					"updatedAt":          now,
+				}); err != nil {
+					return err
+				}
+			}
+		}
+
+		if fromLegacy {
+			if err := tx.Update(userRef, []firestore.Update{
+				{Path: "mpinHash", Value: firestore.Delete},
+			}); err != nil {
+				return err
+			}
+		}
+
+		// Reveal suspension status only after caller proves knowledge of valid MPIN
+		if user.IsBlocked || !user.IsActive {
+			outcome = mpinOutcomeSuspended
+			return nil
+		}
+
+		loggedUser = user
+		outcome = mpinOutcomeSuccess
+		return nil
+	})
+	if txErr != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database error"})
 		return
 	}
 
-	if user.IsBlocked || !user.IsActive {
+	switch outcome {
+	case mpinOutcomeGenericFail:
+		runDummyMPINCheck(mpin)
+		c.JSON(http.StatusUnauthorized, gin.H{"error": genericMPINError})
+		return
+	case mpinOutcomeInvalid:
+		c.JSON(http.StatusUnauthorized, gin.H{"error": genericMPINError})
+		return
+	case mpinOutcomeLocked:
+		c.JSON(http.StatusTooManyRequests, gin.H{
+			"error": genericMPINLockedError,
+			"code":  "MPIN_LOCKED",
+		})
+		return
+	case mpinOutcomeSuspended:
 		c.JSON(http.StatusForbidden, gin.H{
 			"error":        suspendedSupportMessage,
 			"code":         "ACCOUNT_SUSPENDED",
 			"supportEmail": models.SupportEmail,
 		})
 		return
-	}
-
-	rawUser := docSnap.Data()
-	mpinEnabled := user.MPINEnabled
-	if _, hasFlag := rawUser["mpinEnabled"]; !hasFlag && user.HasMPIN {
-		mpinEnabled = true
-	}
-
-	if !user.HasMPIN {
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": "MPIN is not set for this account. Please sign in with Google first and set your MPIN in Profile Settings.",
-			"code":  "MPIN_NOT_SET",
+	case mpinOutcomeSuccess:
+		customToken, err := config.FirebaseAuth.CustomToken(ctx, loggedUser.UID)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate login token"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"customToken": customToken,
+			"user": gin.H{
+				"uid":               loggedUser.UID,
+				"userId":            loggedUser.UserID,
+				"username":          loggedUser.Username,
+				"isProfileComplete": loggedUser.IsProfileComplete,
+				"isBlocked":         loggedUser.IsBlocked,
+			},
 		})
 		return
-	}
-
-	if !mpinEnabled {
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": "MPIN login is disabled for this account. Please sign in with Google or enable MPIN in Profile Settings.",
-			"code":  "MPIN_DISABLED",
-		})
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Unable to complete login"})
 		return
 	}
-
-	secretRef := config.FirestoreClient.Collection("user_secrets").Doc(user.UID)
-	secretSnap, secretErr := secretRef.Get(ctx)
-	var secret models.UserSecret
-	if secretErr == nil && secretSnap.Exists() {
-		_ = secretSnap.DataTo(&secret)
-	}
-
-	if secret.MPINLockedUntil != nil && now.Before(*secret.MPINLockedUntil) {
-		remaining := formatRemainingDuration(secret.MPINLockedUntil.Sub(now))
-		c.JSON(http.StatusTooManyRequests, gin.H{
-			"error": fmt.Sprintf(
-				"MPIN login is temporarily blocked due to incorrect attempts. Try again in %s, or sign in with Google.",
-				remaining,
-			),
-			"code":        "MPIN_LOCKED",
-			"lockedUntil": secret.MPINLockedUntil.Format(time.RFC3339),
-		})
-		return
-	}
-
-	storedHash := secret.MPINHash
-	if storedHash == "" {
-		storedHash = user.MPINHash
-	}
-	if storedHash == "" {
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": "MPIN is not set for this account. Please sign in with Google first.",
-			"code":  "MPIN_NOT_SET",
-		})
-		return
-	}
-
-	if err := bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(mpin)); err != nil {
-		attempts := secret.FailedMPINAttempts + 1
-		stage := secret.MPINLockStage
-		var lockedUntil *time.Time
-		var errMsg string
-
-		if stage == 0 {
-			if attempts >= 3 {
-				t := now.Add(30 * time.Minute)
-				lockedUntil = &t
-				stage = 1
-				errMsg = "3 incorrect MPIN attempts. MPIN login is blocked for 30 minutes. You can still sign in with Google."
-			} else {
-				left := 3 - attempts
-				errMsg = fmt.Sprintf("Incorrect MPIN. %d attempt(s) left before a 30-minute MPIN lock.", left)
-			}
-		} else {
-			postInitial := attempts - 3
-			if postInitial > 0 && postInitial%2 == 0 {
-				t := now.Add(12 * time.Hour)
-				lockedUntil = &t
-				stage = 2
-				errMsg = "MPIN login is blocked for 12 hours due to repeated incorrect attempts. You can still sign in with Google."
-			} else {
-				errMsg = "Incorrect MPIN. 1 attempt left before a 12-hour MPIN lock."
-			}
-		}
-
-		secretUpdate := map[string]interface{}{
-			"failedMpinAttempts": attempts,
-			"mpinLockStage":      stage,
-			"updatedAt":          now,
-		}
-		if lockedUntil != nil {
-			secretUpdate["mpinLockedUntil"] = *lockedUntil
-		} else {
-			secretUpdate["mpinLockedUntil"] = firestore.Delete
-		}
-		_, _ = secretRef.Set(ctx, secretUpdate, firestore.MergeAll)
-
-		statusCode := http.StatusUnauthorized
-		if lockedUntil != nil {
-			statusCode = http.StatusTooManyRequests
-		}
-		c.JSON(statusCode, gin.H{"error": errMsg})
-		return
-	}
-
-	if secret.FailedMPINAttempts > 0 || secret.MPINLockStage > 0 || secret.MPINLockedUntil != nil {
-		_, _ = secretRef.Set(ctx, map[string]interface{}{
-			"failedMpinAttempts": 0,
-			"mpinLockStage":      0,
-			"mpinLockedUntil":    firestore.Delete,
-			"updatedAt":          now,
-		}, firestore.MergeAll)
-	}
-
-	customToken, err := config.FirebaseAuth.CustomToken(ctx, user.UID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate login token"})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"customToken": customToken,
-		"user": gin.H{
-			"uid":               user.UID,
-			"userId":            user.UserID,
-			"username":          user.Username,
-			"isProfileComplete": user.IsProfileComplete,
-			"isBlocked":         user.IsBlocked,
-		},
-	})
 }
 
 // POST /api/v1/user/complete-onboarding (Protected)
