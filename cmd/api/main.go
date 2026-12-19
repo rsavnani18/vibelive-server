@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"net/http"
 	"os"
 	"strings"
 
@@ -13,11 +14,22 @@ import (
 	"github.com/rsavnani18/vibelive-server/internal/middleware"
 )
 
+const maxRequestBodyBytes = 1 << 20 // 1 MB cap for JSON API requests
+
 func securityHeadersMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("X-Frame-Options", "DENY")
 		c.Header("Referrer-Policy", "strict-origin-when-cross-origin")
+		c.Next()
+	}
+}
+
+func maxBodySizeMiddleware(limit int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if c.Request.Body != nil {
+			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+		}
 		c.Next()
 	}
 }
@@ -32,6 +44,7 @@ func main() {
 
 	r := gin.Default()
 	r.Use(securityHeadersMiddleware())
+	r.Use(maxBodySizeMiddleware(maxRequestBodyBytes))
 
 	// Trusted proxy configuration to prevent spoofed X-Forwarded-For IP rate-limit bypass
 	rawProxies := strings.TrimSpace(os.Getenv("TRUSTED_PROXIES"))
@@ -124,7 +137,7 @@ func main() {
 		api.GET("/wallet/beans/ledger", handlers.GetBeansLedger)
 		api.POST("/wallet/beans/exchange", handlers.ExchangeBeans)
 
-		// Party Rooms (Serverless-safe lifecycle, Zego token, profile snapshot, nearby sorting)
+		// Party Rooms (Serverless-safe lifecycle, room-scoped Zego token, profile snapshot, nearby sorting)
 		api.POST("/party/draft", handlers.SavePartyDraft)
 		api.POST("/party/start", handlers.StartPartyRoom)
 		api.POST("/party/token", handlers.GetPartyToken)
@@ -141,9 +154,8 @@ func main() {
 		api.POST("/notifications/token", handlers.RegisterFCMToken)
 		api.DELETE("/notifications/token", handlers.UnregisterFCMToken)
 
-		// Media & Realtime Integrations
+		// Media Integrations
 		api.GET("/imagekit/auth", handlers.GetImageKitAuth)
-		api.POST("/zego/token", handlers.GetZegoToken)
 	}
 
 	port := os.Getenv("PORT")

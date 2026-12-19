@@ -215,6 +215,29 @@ func SendNewMessage(recipientUID, senderUserID, senderName, senderAvatar, previe
 	})
 }
 
+// SendNewMessageSync delivers a DM push within a short timeout before serverless HTTP response returns.
+func SendNewMessageSync(parentCtx context.Context, recipientUID, senderUserID, senderName, senderAvatar, previewText string) {
+	ctx, cancel := context.WithTimeout(parentCtx, 2500*time.Millisecond)
+	defer cancel()
+
+	cleanPreview := strings.TrimSpace(previewText)
+	if len([]rune(cleanPreview)) > 110 {
+		cleanPreview = string([]rune(cleanPreview)[:107]) + "..."
+	}
+
+	SendToUser(ctx, recipientUID, PushPayload{
+		Type:      "direct_message",
+		Title:     senderName,
+		Body:      cleanPreview,
+		Route:     "/messages?to=" + senderUserID,
+		ImageURL:  senderAvatar,
+		ChannelID: ChannelMessages,
+		Data: map[string]string{
+			"senderUserId": senderUserID,
+		},
+	})
+}
+
 // 2. Followed User Came Online
 func SendFollowerOnline(followerUIDs []string, hostUserID, hostName, hostAvatar string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

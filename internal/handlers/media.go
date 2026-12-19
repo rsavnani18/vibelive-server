@@ -22,8 +22,18 @@ import (
 	"github.com/rsavnani18/vibelive-server/internal/models"
 )
 
+type zegoRoomTokenPayload struct {
+	RoomID       string      `json:"room_id"`
+	Privilege    map[int]int `json:"privilege"`
+	StreamIDList []string    `json:"stream_id_list"`
+}
+
 // GET /api/v1/imagekit/auth (Protected - Active Non-Blocked Accounts Only)
 func GetImageKitAuth(c *gin.Context) {
+	c.Header("Cache-Control", "no-store, no-cache, must-revalidate, private")
+	c.Header("Pragma", "no-cache")
+	c.Header("Expires", "0")
+
 	if !config.ImageKit.Configured {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ImageKit not configured"})
 		return
@@ -62,7 +72,7 @@ func GetImageKitAuth(c *gin.Context) {
 	}
 	token := hex.EncodeToString(tokenBytes)
 
-	expire := strconv.FormatInt(time.Now().Add(30*time.Minute).Unix(), 10)
+	expire := strconv.FormatInt(time.Now().UTC().Add(30*time.Minute).Unix(), 10)
 
 	mac := hmac.New(sha1.New, []byte(config.ImageKit.PrivateKey))
 	mac.Write([]byte(token + expire))
@@ -138,34 +148,21 @@ func generateZegoToken04(appID uint32, userID string, secret string, effectiveTi
 	return "04" + base64.StdEncoding.EncodeToString(buf.Bytes()), nil
 }
 
-// POST /api/v1/zego/token (Protected - Active Non-Blocked Accounts Only)
-func GetZegoToken(c *gin.Context) {
-	_, user, ok := loadActiveUserForSettings(c)
-	if !ok {
-		return
+// generatePartyZegoToken pins a Zego Token04 strictly to one roomId and the caller's own streamId.
+func generatePartyZegoToken(appID uint32, userID, roomID, secret string, effectiveTimeInSeconds int64) (string, error) {
+	if strings.TrimSpace(roomID) == "" || strings.TrimSpace(userID) == "" {
+		return "", fmt.Errorf("roomId and userId are required for Zego token")
 	}
-
-	if !config.Zego.Configured {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ZegoCloud not configured"})
-		return
-	}
-
-	var req struct {
-		RoomID string `json:"roomId"`
-	}
-	_ = c.ShouldBindJSON(&req)
-	roomID := strings.TrimSpace(req.RoomID)
-
-	token, err := generateZegoToken04(config.Zego.AppID, user.UID, config.Zego.ServerSecret, 7200, "")
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate Zego token"})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"appId":  config.Zego.AppID,
-		"token":  token,
-		"userId": user.UID,
-		"roomId": roomID,
+	payloadBytes, err := json.Marshal(zegoRoomTokenPayload{
+		RoomID: roomID,
+		Privilege: map[int]int{
+			1: 1, // Room login allowed only for roomID
+			2: 1, // Audio publish allowed only for stream_id_list in roomID
+		},
+		StreamIDList: []string{fmt.Sprintf("vl_%s_%s", roomID, userID)},
 	})
+	if err != nil {
+		return "", err
+	}
+	return generateZegoToken04(appID, userID, secret, effectiveTimeInSeconds, string(payloadBytes))
 }

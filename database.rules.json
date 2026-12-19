@@ -43,6 +43,7 @@
       "$roomId": {
         ".read": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && (data.child('meta/isActive').val() === true || data.child('meta/ownerUid').val() === auth.uid)",
         "meta": {
+          ".read": "auth != null && root.child('banned_users').child(auth.uid).val() !== true",
           ".write": false
         },
         "profiles": {

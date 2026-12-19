@@ -1,13 +1,90 @@
 package handlers
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
 	"unicode"
+
+	"firebase.google.com/go/v4/db"
+	"github.com/rsavnani18/vibelive-server/internal/config"
 )
 
 const suspendedSupportMessage = "Your account is suspended by admin. Please contact our email support: codevix26@gmail.com"
+
+type rtdbRateState struct {
+	Count       int   `json:"count"`
+	WindowStart int64 `json:"windowStart"`
+}
+
+func safeRTDBRateKey(raw string) string {
+	cleaned := strings.TrimSpace(raw)
+	if cleaned == "" {
+		return "empty"
+	}
+	if len(cleaned) <= 64 && !strings.ContainsAny(cleaned, ".#$[]/ \t\r\n") {
+		return cleaned
+	}
+	sum := sha256.Sum256([]byte(cleaned))
+	return hex.EncodeToString(sum[:16])
+}
+
+// allowDistributedRateLimit enforces a serverless-safe fixed-window limit in RTDB across all Vercel instances.
+func allowDistributedRateLimit(
+	ctx context.Context,
+	bucket string,
+	key string,
+	limit int,
+	window time.Duration,
+	now time.Time,
+	fallbackMap map[string]ipRateEntry,
+) bool {
+	if strings.TrimSpace(key) == "" || limit <= 0 {
+		return true
+	}
+
+	if config.RealtimeDBClient == nil {
+		return allowRateEntry(fallbackMap, key, limit, now)
+	}
+
+	txCtx, cancel := context.WithTimeout(ctx, 1800*time.Millisecond)
+	defer cancel()
+
+	nowMs := now.UnixMilli()
+	windowMs := window.Milliseconds()
+	ref := config.RealtimeDBClient.NewRef("rate_limits/" + safeRTDBRateKey(bucket) + "/" + safeRTDBRateKey(key))
+
+	allowed := true
+	err := ref.Transaction(txCtx, func(tn db.TransactionNode) (interface{}, error) {
+		var st rtdbRateState
+		_ = tn.Unmarshal(&st)
+
+		if st.WindowStart <= 0 || nowMs-st.WindowStart >= windowMs {
+			allowed = true
+			return rtdbRateState{
+				Count:       1,
+				WindowStart: nowMs,
+			}, nil
+		}
+
+		if st.Count >= limit {
+			allowed = false
+			return st, nil
+		}
+
+		st.Count++
+		allowed = true
+		return st, nil
+	})
+	if err != nil {
+		return allowRateEntry(fallbackMap, key, limit, now)
+	}
+
+	return allowed
+}
 
 // sanitizeDisplayText strips invisible Unicode directional spoofing & control characters
 func sanitizeDisplayText(input string) string {

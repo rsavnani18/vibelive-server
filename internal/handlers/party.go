@@ -911,7 +911,7 @@ func StartPartyRoom(c *gin.Context) {
 		}
 	}
 
-	token, err := generateZegoToken04(zegoAppID, user.UID, zegoSecret, partyZegoTokenTTLSeconds, "")
+	token, err := generatePartyZegoToken(zegoAppID, user.UID, savedRoom.RoomID, zegoSecret, partyZegoTokenTTLSeconds)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate voice token"})
 		return
@@ -930,7 +930,7 @@ func StartPartyRoom(c *gin.Context) {
 	})
 }
 
-// POST /api/v1/party/token (Protected - Writes authoritative RTDB profile snapshot & returns Zego token)
+// POST /api/v1/party/token (Protected - Writes authoritative RTDB profile snapshot & returns room-scoped Zego token)
 func GetPartyToken(c *gin.Context) {
 	if config.FirestoreClient == nil || config.RealtimeDBClient == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database services unavailable"})
@@ -986,7 +986,7 @@ func GetPartyToken(c *gin.Context) {
 
 	isOwner := room.OwnerUID == user.UID
 	if !isOwner {
-		blocked, err := isBlockedBetweenUsers(ctx, user.UID, room.OwnerUID)
+		blocked, err := isEitherBlocked(ctx, user.UID, room.OwnerUID)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify room permissions"})
 			return
@@ -1022,7 +1022,7 @@ func GetPartyToken(c *gin.Context) {
 		return
 	}
 
-	token, err := generateZegoToken04(zegoAppID, user.UID, zegoSecret, partyZegoTokenTTLSeconds, "")
+	token, err := generatePartyZegoToken(zegoAppID, user.UID, room.RoomID, zegoSecret, partyZegoTokenTTLSeconds)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate voice token"})
 		return
@@ -1423,7 +1423,7 @@ func RotatePartyZego(c *gin.Context) {
 	}
 	_ = config.RealtimeDBClient.NewRef("party_rooms/"+roomID+"/meta/zegoAppId").Set(ctx, config.Zego.AppID)
 
-	token, err := generateZegoToken04(config.Zego.AppID, user.UID, config.Zego.ServerSecret, partyZegoTokenTTLSeconds, "")
+	token, err := generatePartyZegoToken(config.Zego.AppID, user.UID, roomID, config.Zego.ServerSecret, partyZegoTokenTTLSeconds)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to generate voice token"})
 		return

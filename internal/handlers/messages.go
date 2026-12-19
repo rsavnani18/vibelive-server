@@ -17,7 +17,12 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const maxDirectMessageLength = 1000
+const (
+	maxDirectMessageLength = 1000
+	dmMaxPerMinute         = 25
+)
+
+var dmRateTracker = make(map[string]ipRateEntry)
 
 type SendDirectMessageRequest struct {
 	ToUID     string `json:"toUid"`
@@ -102,26 +107,6 @@ func resolveUserByUIDOrUserID(ctx context.Context, identifier string) (*models.U
 	return &user, nil
 }
 
-func isBlockedBetweenUsers(ctx context.Context, uidA, uidB string) (bool, error) {
-	docAB, err := config.FirestoreClient.Collection("users").Doc(uidA).Collection("blocked").Doc(uidB).Get(ctx)
-	if err == nil && docAB.Exists() {
-		return true, nil
-	}
-	if err != nil && status.Code(err) != codes.NotFound {
-		return false, err
-	}
-
-	docBA, err := config.FirestoreClient.Collection("users").Doc(uidB).Collection("blocked").Doc(uidA).Get(ctx)
-	if err == nil && docBA.Exists() {
-		return true, nil
-	}
-	if err != nil && status.Code(err) != codes.NotFound {
-		return false, err
-	}
-
-	return false, nil
-}
-
 // POST /api/v1/messages/send
 func SendDirectMessage(c *gin.Context) {
 	if config.FirestoreClient == nil || config.RealtimeDBClient == nil {
@@ -129,9 +114,18 @@ func SendDirectMessage(c *gin.Context) {
 		return
 	}
 
-	senderUID := strings.TrimSpace(c.GetString("uid"))
-	if senderUID == "" {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+	_, sender, ok := loadActiveUserForSettings(c)
+	if !ok {
+		return
+	}
+	if !sender.IsProfileComplete {
+		c.JSON(http.StatusForbidden, gin.H{"error": "Please complete your profile before sending messages."})
+		return
+	}
+
+	ctx := c.Request.Context()
+	if !allowDistributedRateLimit(ctx, "dm", sender.UID, dmMaxPerMinute, time.Minute, time.Now().UTC(), dmRateTracker) {
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "You are sending messages too fast. Please wait a moment."})
 		return
 	}
 
@@ -160,18 +154,6 @@ func SendDirectMessage(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
-
-	sender, err := resolveUserByUIDOrUserID(ctx, senderUID)
-	if err != nil {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "Sender account not found"})
-		return
-	}
-	if sender.IsBlocked {
-		c.JSON(http.StatusForbidden, gin.H{"error": suspendedSupportMessage})
-		return
-	}
-
 	recipient, err := resolveUserByUIDOrUserID(ctx, targetIdentifier)
 	if err != nil {
 		if err == errTargetUserNotFound {
@@ -186,12 +168,12 @@ func SendDirectMessage(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "You cannot message yourself"})
 		return
 	}
-	if recipient.IsBlocked {
+	if recipient.IsBlocked || !recipient.IsActive || !recipient.IsProfileComplete {
 		c.JSON(http.StatusForbidden, gin.H{"error": "This user is unavailable"})
 		return
 	}
 
-	blocked, err := isBlockedBetweenUsers(ctx, sender.UID, recipient.UID)
+	blocked, err := isEitherBlocked(ctx, sender.UID, recipient.UID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to verify chat permissions"})
 		return
@@ -266,8 +248,9 @@ func SendDirectMessage(c *gin.Context) {
 	}
 	_ = recipientInboxRef.Set(ctx, recipientInbox)
 
-	// Trigger non-blocking FCM push notification (Web + Android APK)
-	go notifications.SendNewMessage(
+	// Synchronous bounded FCM push so Vercel serverless never freezes the goroutine mid-flight
+	notifications.SendNewMessageSync(
+		ctx,
 		recipient.UID,
 		sender.UserID,
 		sender.Username,

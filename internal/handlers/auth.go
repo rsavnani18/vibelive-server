@@ -94,15 +94,15 @@ func allowRateEntry(tracker map[string]ipRateEntry, key string, limit int, now t
 	return true
 }
 
-func allowMPINLoginIP(ip string, now time.Time) bool {
-	return allowRateEntry(mpinIPTracker, ip, 15, now)
+func allowMPINLoginIP(ctx context.Context, ipHash string, now time.Time) bool {
+	return allowDistributedRateLimit(ctx, "mpin_ip", ipHash, 15, time.Minute, now, mpinIPTracker)
 }
 
-func allowMPINLoginPair(ipHash, userID string, now time.Time) bool {
+func allowMPINLoginPair(ctx context.Context, ipHash, userID string, now time.Time) bool {
 	if ipHash == "" || userID == "" {
 		return true
 	}
-	return allowRateEntry(mpinPairTracker, ipHash+":"+userID, 5, now)
+	return allowDistributedRateLimit(ctx, "mpin_pair", ipHash+"_"+userID, 5, time.Minute, now, mpinPairTracker)
 }
 
 func hashClientIP(ip string) string {
@@ -468,9 +468,11 @@ func SyncUser(c *gin.Context) {
 
 // POST /api/v1/auth/mpin-login (Public - IP + Per-Account Anti-Enumeration & Transactional Lockout)
 func MPINLogin(c *gin.Context) {
+	ctx := c.Request.Context()
 	now := time.Now().UTC()
 	clientIP := c.ClientIP()
-	if !allowMPINLoginIP(clientIP, now) {
+	ipHash := hashClientIP(clientIP)
+	if !allowMPINLoginIP(ctx, ipHash, now) {
 		c.JSON(http.StatusTooManyRequests, gin.H{
 			"error": "Too many login attempts from your network. Please wait a minute and try again.",
 		})
@@ -495,15 +497,13 @@ func MPINLogin(c *gin.Context) {
 		return
 	}
 
-	ipHash := hashClientIP(clientIP)
-	if !allowMPINLoginPair(ipHash, userID, now) {
+	if !allowMPINLoginPair(ctx, ipHash, userID, now) {
 		c.JSON(http.StatusTooManyRequests, gin.H{
 			"error": genericMPINLockedError,
 		})
 		return
 	}
 
-	ctx := c.Request.Context()
 	iter := config.FirestoreClient.Collection("users").Where("userId", "==", userID).Limit(1).Documents(ctx)
 	initialSnap, err := iter.Next()
 	if err == iterator.Done {
@@ -802,9 +802,13 @@ func MPINLogin(c *gin.Context) {
 	}
 }
 
-// POST /api/v1/user/complete-onboarding (Protected)
+// POST /api/v1/user/complete-onboarding (Protected - Single-Use Transactional Profile Lock)
 func CompleteOnboarding(c *gin.Context) {
 	uid := c.GetString("uid")
+	if uid == "" {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "Unauthorized"})
+		return
+	}
 
 	var req struct {
 		Username  string   `json:"username" binding:"required"`
@@ -840,29 +844,8 @@ func CompleteOnboarding(c *gin.Context) {
 		return
 	}
 
-	ctx := c.Request.Context()
-	docRef := config.FirestoreClient.Collection("users").Doc(uid)
-	existingSnap, err := docRef.Get(ctx)
-	if err != nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "User record not found. Please login again."})
-		return
-	}
-
-	var existingUser models.User
-	if err := existingSnap.DataTo(&existingUser); err == nil {
-		if existingUser.IsBlocked || !existingUser.IsActive {
-			c.JSON(http.StatusForbidden, gin.H{
-				"error":        suspendedSupportMessage,
-				"code":         "ACCOUNT_SUSPENDED",
-				"supportEmail": models.SupportEmail,
-			})
-			return
-		}
-	}
-
 	avatarUrl := strings.TrimSpace(req.AvatarUrl)
-	endpoint := strings.TrimRight(config.ImageKit.URLEndpoint, "/")
-	if avatarUrl != "" && (endpoint == "" || !strings.HasPrefix(avatarUrl, endpoint+"/")) {
+	if avatarUrl != "" && !isValidPartyImageKitURL(avatarUrl) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid avatar URL"})
 		return
 	}
@@ -874,46 +857,143 @@ func CompleteOnboarding(c *gin.Context) {
 		}
 	}
 
-	now := time.Now().UTC()
-	updates := []firestore.Update{
-		{Path: "username", Value: username},
-		{Path: "gender", Value: gender},
-		{Path: "birthYear", Value: req.BirthYear},
-		{Path: "avatarUrl", Value: avatarUrl},
-		{Path: "isProfileComplete", Value: true},
-		{Path: "updatedAt", Value: now},
+	ctx := c.Request.Context()
+	docRef := config.FirestoreClient.Collection("users").Doc(uid)
+	existingSnap, err := docRef.Get(ctx)
+	if err != nil {
+		if status.Code(err) == codes.NotFound {
+			c.JSON(http.StatusNotFound, gin.H{"error": "User record not found. Please login again."})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database error"})
+		return
 	}
 
-	if req.Lat != nil && req.Lng != nil {
-		lat, lng := *req.Lat, *req.Lng
-		if !math.IsNaN(lat) && !math.IsNaN(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180 && !(lat == 0 && lng == 0) {
+	var existingUser models.User
+	if err := existingSnap.DataTo(&existingUser); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to read user profile"})
+		return
+	}
+	if existingUser.IsBlocked || !existingUser.IsActive {
+		c.JSON(http.StatusForbidden, gin.H{
+			"error":        suspendedSupportMessage,
+			"code":         "ACCOUNT_SUSPENDED",
+			"supportEmail": models.SupportEmail,
+		})
+		return
+	}
+	if existingUser.IsProfileComplete {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "Profile setup is already completed. Use Profile Settings to make changes.",
+			"code":  "PROFILE_ALREADY_COMPLETE",
+		})
+		return
+	}
+
+	// Reverse-geocode outside the Firestore transaction
+	hasCoords := false
+	var lat, lng float64
+	var city, country string
+	if req.Lat != nil && req.Lng != nil && hasValidCoords(*req.Lat, *req.Lng) {
+		hasCoords = true
+		lat, lng = *req.Lat, *req.Lng
+		city, country = reverseGeocode(ctx, lat, lng)
+	}
+
+	var (
+		updatedUser models.User
+		errStatus   int
+		errCode     string
+		errMsg      string
+	)
+
+	txErr := config.FirestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		errStatus = 0
+		errCode = ""
+		errMsg = ""
+
+		snap, err := tx.Get(docRef)
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				errStatus = http.StatusNotFound
+				errMsg = "User record not found. Please login again."
+				return nil
+			}
+			return err
+		}
+
+		var curUser models.User
+		if err := snap.DataTo(&curUser); err != nil {
+			return err
+		}
+		if curUser.IsBlocked || !curUser.IsActive {
+			errStatus = http.StatusForbidden
+			errCode = "ACCOUNT_SUSPENDED"
+			errMsg = suspendedSupportMessage
+			return nil
+		}
+		if curUser.IsProfileComplete {
+			errStatus = http.StatusConflict
+			errCode = "PROFILE_ALREADY_COMPLETE"
+			errMsg = "Profile setup is already completed. Use Profile Settings to make changes."
+			return nil
+		}
+
+		now := time.Now().UTC()
+		updates := []firestore.Update{
+			{Path: "username", Value: username},
+			{Path: "gender", Value: gender},
+			{Path: "birthYear", Value: req.BirthYear},
+			{Path: "avatarUrl", Value: avatarUrl},
+			{Path: "isProfileComplete", Value: true},
+			{Path: "updatedAt", Value: now},
+		}
+
+		curUser.Username = username
+		curUser.Gender = gender
+		curUser.BirthYear = req.BirthYear
+		curUser.AvatarUrl = avatarUrl
+		curUser.IsProfileComplete = true
+		curUser.UpdatedAt = now
+
+		if hasCoords {
 			updates = append(updates,
 				firestore.Update{Path: "lat", Value: lat},
 				firestore.Update{Path: "lng", Value: lng},
 			)
-			city, country := reverseGeocode(ctx, lat, lng)
+			curUser.Lat = lat
+			curUser.Lng = lng
 			if city != "" {
 				updates = append(updates, firestore.Update{Path: "city", Value: city})
+				curUser.City = city
 			}
 			if country != "" {
 				updates = append(updates, firestore.Update{Path: "country", Value: country})
+				curUser.Country = country
 			}
 		}
-	}
 
-	if _, err := docRef.Update(ctx, updates); err != nil {
+		if err := tx.Update(docRef, updates); err != nil {
+			return err
+		}
+		updatedUser = curUser
+		return nil
+	})
+	if txErr != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to complete onboarding"})
 		return
 	}
-
-	docSnap, err := docRef.Get(ctx)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch updated profile"})
+	if errStatus != 0 {
+		resp := gin.H{"error": errMsg}
+		if errCode != "" {
+			resp["code"] = errCode
+		}
+		if errCode == "ACCOUNT_SUSPENDED" {
+			resp["supportEmail"] = models.SupportEmail
+		}
+		c.JSON(errStatus, resp)
 		return
 	}
-
-	var updatedUser models.User
-	_ = docSnap.DataTo(&updatedUser)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "Profile completed successfully",
