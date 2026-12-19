@@ -17,6 +17,9 @@ var ImageKit ImageKitConfig
 
 func cleanImageKitEnv(key string) string {
 	val := strings.TrimSpace(os.Getenv(key))
+	val = strings.ReplaceAll(val, "\r", "")
+	val = strings.ReplaceAll(val, "\n", "")
+	val = strings.TrimSpace(val)
 	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
 		val = strings.TrimSpace(val[1 : len(val)-1])
 	}
