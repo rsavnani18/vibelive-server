@@ -8,7 +8,7 @@ const (
 	PartyMaxSeats            = 9
 	PartyRoomImageKitFolder  = "/vibelive/party-rooms"
 	PartyOwnerOfflineGrace   = 90 * time.Second
-	PartyHeartbeatStaleAfter = 120 * time.Second
+	PartyHeartbeatStaleAfter = 65 * time.Second
 	PartyChatRetentionMs     = int64(2 * 60 * 1000) // Ephemeral chat trim window (2 min)
 	PartyMaxChatLength       = 220
 )

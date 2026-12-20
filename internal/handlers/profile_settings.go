@@ -234,8 +234,7 @@ func UpdateAvatar(c *gin.Context) {
 	}
 
 	newAvatar := strings.TrimSpace(req.AvatarUrl)
-	endpoint := strings.TrimRight(config.ImageKit.URLEndpoint, "/")
-	if endpoint == "" || !strings.HasPrefix(newAvatar, endpoint+"/") {
+	if !isValidPartyImageKitURL(newAvatar) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid avatar media URL"})
 		return
 	}

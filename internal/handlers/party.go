@@ -23,10 +23,12 @@ import (
 )
 
 const (
-	partyZegoTokenTTLSeconds = int64(7200)
-	partyMaxChatTrimBatch    = 200
-	partyMaxNearbyResults    = 200
-	partyMaxSeatDiffCap      = int64(18)
+	partyZegoTokenTTLSeconds  = int64(7200)
+	partyMaxChatTrimBatch     = 200
+	partyMaxNearbyResults     = 200
+	partyMaxSeatDiffCap       = int64(18)
+	partyGhostSeatEvictMs     = int64(25_000)
+	partyJoinStaleCheckWindow = 35 * time.Second
 
 	partySeatEventWeight = int64(10)
 	partyGameEventWeight = int64(25)
@@ -292,15 +294,17 @@ func closePartyRoom(ctx context.Context, roomID, reason string, forceRTDBCleanup
 
 	if roomExists && (closedNow || forceRTDBCleanup) && config.RealtimeDBClient != nil {
 		cleanup := map[string]interface{}{
-			"meta/isActive": false,
-			"meta/endedAt":  nowMs,
-			"ownerStatus":   nil,
-			"presence":      nil,
-			"profiles":      nil,
-			"seats":         nil,
-			"user_seat":     nil,
-			"chat":          nil,
-			"chat_rate":     nil,
+			"meta/isActive":  false,
+			"meta/endedAt":   nowMs,
+			"ownerStatus":    nil,
+			"presence":       nil,
+			"profiles":       nil,
+			"seats":          nil,
+			"user_seat":      nil,
+			"seat_missing":   nil,
+			"seat_reactions": nil,
+			"chat":           nil,
+			"chat_rate":      nil,
 		}
 		if err := config.RealtimeDBClient.NewRef("party_rooms/"+roomID).Update(ctx, cleanup); err != nil {
 			log.Printf("closePartyRoom RTDB cleanup failed (roomId=%s, reason=%s): %v\n", roomID, reason, err)
@@ -996,7 +1000,8 @@ func GetPartyToken(c *gin.Context) {
 			return
 		}
 
-		if isPartyRoomStale(&room, now) {
+		// Check RTDB ownerStatus & heartbeat promptly whenever heartbeat is >35s old
+		if room.LastHeartbeatAt == nil || now.Sub(*room.LastHeartbeatAt) > partyJoinStaleCheckWindow || isPartyRoomStale(&room, now) {
 			closed, _, _ := evaluateAndCloseIfStale(ctx, &room, now)
 			if closed {
 				c.JSON(http.StatusGone, gin.H{"error": "This party room has ended.", "code": "ROOM_ENDED"})
@@ -1098,7 +1103,7 @@ func EndPartyRoom(c *gin.Context) {
 	})
 }
 
-// POST /api/v1/party/heartbeat (Protected - Owner only, serverless-safe sync & ephemeral chat trim)
+// POST /api/v1/party/heartbeat (Protected - Owner only, serverless-safe sync, ghost seat cleanup & ephemeral chat trim)
 func PartyHeartbeat(c *gin.Context) {
 	if config.FirestoreClient == nil || config.RealtimeDBClient == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database services unavailable"})
@@ -1149,14 +1154,61 @@ func PartyHeartbeat(c *gin.Context) {
 		return
 	}
 
+	var seatMissingMap map[string]int64
+	_ = roomRTDBRef.Child("seat_missing").Get(ctx, &seatMissingMap)
+
+	onlineUIDs := make(map[string]bool, len(presenceMap))
 	memberCount := 0
 	for uid, p := range presenceMap {
 		if uid != "" && p.UID != "" {
+			onlineUIDs[uid] = true
 			memberCount++
 		}
 	}
 	if memberCount < 1 {
 		memberCount = 1
+	}
+
+	// Auto-evict ghost seated guests (disconnected >25s across consecutive heartbeats without harming 1-2s network blips)
+	ghostUpdates := make(map[string]interface{})
+	activeSeatedGuests := make(map[string]bool)
+	for seatKey, seat := range seatsMap {
+		if seat.UID == "" || seat.UID == user.UID || seat.SeatNumber < 2 {
+			continue
+		}
+		activeSeatedGuests[seat.UID] = true
+		if onlineUIDs[seat.UID] {
+			if _, wasMissing := seatMissingMap[seat.UID]; wasMissing {
+				ghostUpdates["seat_missing/"+seat.UID] = nil
+			}
+			continue
+		}
+
+		firstMissingMs := seatMissingMap[seat.UID]
+		if firstMissingMs <= 0 {
+			ghostUpdates["seat_missing/"+seat.UID] = nowMs
+			continue
+		}
+		if nowMs-firstMissingMs >= partyGhostSeatEvictMs {
+			ghostUpdates["seats/"+seatKey] = map[string]interface{}{
+				"seatNumber": seat.SeatNumber,
+				"locked":     seat.Locked,
+				"giftCount":  seat.GiftCount,
+			}
+			ghostUpdates["user_seat/"+seat.UID] = nil
+			ghostUpdates["seat_missing/"+seat.UID] = nil
+			ghostUpdates["seat_reactions/"+seatKey] = nil
+			seatsMap[seatKey] = models.PartySeatState{
+				SeatNumber: seat.SeatNumber,
+				Locked:     seat.Locked,
+				GiftCount:  seat.GiftCount,
+			}
+		}
+	}
+	for missingUID := range seatMissingMap {
+		if !activeSeatedGuests[missingUID] {
+			ghostUpdates["seat_missing/"+missingUID] = nil
+		}
 	}
 
 	roomRef := config.FirestoreClient.Collection("party_rooms").Doc(roomID)
@@ -1272,7 +1324,7 @@ func PartyHeartbeat(c *gin.Context) {
 		return
 	}
 
-	_ = roomRTDBRef.Update(ctx, map[string]interface{}{
+	rtdbUpdates := map[string]interface{}{
 		"meta/lastHeartbeatAt": nowMs,
 		"ownerStatus": models.PartyOwnerStatus{
 			Online:    true,
@@ -1280,7 +1332,11 @@ func PartyHeartbeat(c *gin.Context) {
 			OfflineAt: 0,
 			SessionID: sessionID,
 		},
-	})
+	}
+	for k, v := range ghostUpdates {
+		rtdbUpdates[k] = v
+	}
+	_ = roomRTDBRef.Update(ctx, rtdbUpdates)
 
 	trimOldPartyChat(ctx, roomID, nowMs)
 
@@ -1457,6 +1513,17 @@ func GetNearbyPartyRooms(c *gin.Context) {
 	staleAfter := models.PartyHeartbeatStaleAfter + models.PartyOwnerOfflineGrace
 	hasCallerLoc := hasValidCoords(user.Lat, user.Lng)
 
+	// Filter out rooms hosted by users the caller has blocked (max 10 docs)
+	blockedOwners := make(map[string]bool)
+	if bDocs, bErr := config.FirestoreClient.Collection("users").Doc(user.UID).
+		Collection("blocked_users").Limit(maxBlockedUsers).Documents(ctx).GetAll(); bErr == nil {
+		for _, d := range bDocs {
+			if d != nil && d.Ref != nil {
+				blockedOwners[d.Ref.ID] = true
+			}
+		}
+	}
+
 	iter := config.FirestoreClient.Collection("party_room_geo").
 		Where("isActive", "==", true).
 		Limit(partyMaxNearbyResults).
@@ -1482,6 +1549,9 @@ func GetNearbyPartyRooms(c *gin.Context) {
 		}
 		var geo models.PartyRoomGeo
 		if err := doc.DataTo(&geo); err != nil || geo.RoomID == "" {
+			continue
+		}
+		if geo.OwnerUID != "" && blockedOwners[geo.OwnerUID] {
 			continue
 		}
 		// Skip stale dead rooms whose owner heartbeat expired

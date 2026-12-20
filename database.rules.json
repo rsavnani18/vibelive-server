@@ -49,6 +49,30 @@
         "profiles": {
           ".write": false
         },
+        "seat_missing": {
+          ".write": false
+        },
+        "seat_reactions": {
+          "$seatKey": {
+            ".write": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && root.child('party_rooms').child($roomId).child('meta/isActive').val() === true && newData.exists() && ($seatKey.matches(/^seat_[1-6]$/) || (root.child('party_rooms').child($roomId).child('meta/seatLayout').val() === 9 && $seatKey.matches(/^seat_[7-9]$/))) && root.child('party_rooms').child($roomId).child('presence').child(auth.uid).exists() && root.child('party_rooms').child($roomId).child('seats').child($seatKey).child('uid').val() === auth.uid && root.child('party_rooms').child($roomId).child('user_seat').child(auth.uid).val() === $seatKey && (!data.exists() || !data.child('createdAt').exists() || data.child('uid').val() !== auth.uid || now - data.child('createdAt').val() >= 1200)",
+            ".validate": "newData.hasChildren(['uid', 'emojiId', 'sessionId', 'createdAt'])",
+            "uid": {
+              ".validate": "newData.isString() && newData.val() === auth.uid"
+            },
+            "emojiId": {
+              ".validate": "newData.isString() && newData.val().matches(/^[a-z0-9_]{2,32}$/)"
+            },
+            "sessionId": {
+              ".validate": "newData.isString() && newData.val() === root.child('party_rooms').child($roomId).child('meta/sessionId').val()"
+            },
+            "createdAt": {
+              ".validate": "newData.isNumber() && newData.val() === now"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
         "ownerStatus": {
           ".write": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && root.child('party_rooms').child($roomId).child('meta/isActive').val() === true && root.child('party_rooms').child($roomId).child('meta/ownerUid').val() === auth.uid && newData.exists()",
           ".validate": "newData.hasChildren(['online', 'lastSeen', 'offlineAt', 'sessionId'])",
@@ -71,7 +95,7 @@
         "chat_rate": {
           "$uid": {
             ".write": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && auth.uid === $uid && root.child('party_rooms').child($roomId).child('meta/isActive').val() === true && newData.exists()",
-            ".validate": "newData.isNumber() && newData.val() === now && (!data.exists() || now - data.val() >= 800)"
+            ".validate": "newData.isNumber() && newData.val() === now && (!data.exists() || now - data.val() >= 650)"
           }
         },
         "presence": {
