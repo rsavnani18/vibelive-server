@@ -151,6 +151,12 @@ func main() {
 		api.GET("/gifts/catalog", handlers.GetGiftCatalog)
 		api.POST("/party/gift/send", handlers.SendPartyGift)
 
+		// Games — Vibe Race (Serverless-safe Car Race + Reusable Bot Engine)
+		api.GET("/games/car-race/state", handlers.GetCarRaceState)
+		api.POST("/games/car-race/tick", handlers.TickCarRace)
+		api.POST("/games/car-race/bet", handlers.PlaceCarRaceBet)
+		api.GET("/games/car-race/history", handlers.GetCarRaceHistory)
+
 		// Direct Messaging (Write-only on Go; reads & read-receipts happen directly via RTDB)
 		api.POST("/messages/send", handlers.SendDirectMessage)
 
