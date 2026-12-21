@@ -58,6 +58,7 @@ type PartyGiftEvent struct {
 	SenderUID       string   `json:"senderUid"`
 	SenderName      string   `json:"senderName"`
 	SenderAvatarURL string   `json:"senderAvatarUrl"`
+	RecipientUIDs   []string `json:"recipientUids"`
 	RecipientNames  []string `json:"recipientNames"`
 	RecipientCount  int      `json:"recipientCount"`
 	CreatedAt       int64    `json:"createdAt"`
@@ -310,8 +311,10 @@ func SendPartyGift(c *gin.Context) {
 	}
 	senderAvatar := normalizePartyAvatar(sender)
 
+	recipientUIDs := make([]string, len(recipients))
 	recipientNames := make([]string, len(recipients))
 	for i, rec := range recipients {
+		recipientUIDs[i] = rec.UID
 		recipientNames[i] = rec.Username
 	}
 	recipientSummary := strings.Join(recipientNames, ", ")
@@ -581,6 +584,7 @@ func SendPartyGift(c *gin.Context) {
 		SenderUID:       sender.UID,
 		SenderName:      senderName,
 		SenderAvatarURL: senderAvatar,
+		RecipientUIDs:   recipientUIDs,
 		RecipientNames:  recipientNames,
 		RecipientCount:  len(recipients),
 		CreatedAt:       nowMs,
@@ -619,6 +623,7 @@ func SendPartyGift(c *gin.Context) {
 		"totalCost":      totalCost,
 		"walletBalance":  finalWallet,
 		"richLevel":      finalRichLevel,
+		"recipientUids":  recipientUIDs,
 		"recipientNames": recipientNames,
 		"serverTimeMs":   nowMs,
 	})
