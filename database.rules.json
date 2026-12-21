@@ -52,6 +52,10 @@
         "seat_missing": {
           ".write": false
         },
+        "gift_events": {
+          ".indexOn": ["createdAt"],
+          ".write": false
+        },
         "seat_reactions": {
           "$seatKey": {
             ".write": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && root.child('party_rooms').child($roomId).child('meta/isActive').val() === true && newData.exists() && ($seatKey.matches(/^seat_[1-6]$/) || (root.child('party_rooms').child($roomId).child('meta/seatLayout').val() === 9 && $seatKey.matches(/^seat_[7-9]$/))) && root.child('party_rooms').child($roomId).child('presence').child(auth.uid).exists() && root.child('party_rooms').child($roomId).child('seats').child($seatKey).child('uid').val() === auth.uid && root.child('party_rooms').child($roomId).child('user_seat').child(auth.uid).val() === $seatKey && (!data.exists() || !data.child('createdAt').exists() || data.child('uid').val() !== auth.uid || now - data.child('createdAt').val() >= 1200)",
@@ -215,7 +219,7 @@
               ".validate": "newData.isBoolean() && (root.child('party_rooms').child($roomId).child('meta/ownerUid').val() === auth.uid || (data.exists() && newData.val() === data.val()) || (!data.exists() && newData.val() === false))"
             },
             "giftCount": {
-              ".validate": "newData.isNumber() && newData.val() >= 0 && ((!data.exists() && newData.val() === 0) || (data.exists() && newData.val() === data.val()))"
+              ".validate": "newData.isNumber() && newData.val() >= 0 && ((!newData.parent().child('uid').exists() && newData.val() === 0) || (!data.parent().child('uid').exists() && newData.val() === 0) || (data.parent().child('uid').exists() && newData.parent().child('uid').exists() && data.parent().child('uid').val() === newData.parent().child('uid').val() && ((!data.exists() && newData.val() === 0) || (data.exists() && newData.val() === data.val()))))"
             },
             "joinedAt": {
               ".validate": "newData.isNumber() && ((data.exists() && data.parent().child('uid').val() === newData.parent().child('uid').val() && newData.val() === data.val()) || (data.parent().child('uid').val() !== newData.parent().child('uid').val() && newData.val() === now))"

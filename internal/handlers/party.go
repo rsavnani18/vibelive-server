@@ -303,6 +303,7 @@ func closePartyRoom(ctx context.Context, roomID, reason string, forceRTDBCleanup
 			"user_seat":      nil,
 			"seat_missing":   nil,
 			"seat_reactions": nil,
+			"gift_events":    nil,
 			"chat":           nil,
 			"chat_rate":      nil,
 		}
@@ -1193,7 +1194,7 @@ func PartyHeartbeat(c *gin.Context) {
 			ghostUpdates["seats/"+seatKey] = map[string]interface{}{
 				"seatNumber": seat.SeatNumber,
 				"locked":     seat.Locked,
-				"giftCount":  seat.GiftCount,
+				"giftCount":  0,
 			}
 			ghostUpdates["user_seat/"+seat.UID] = nil
 			ghostUpdates["seat_missing/"+seat.UID] = nil
@@ -1201,7 +1202,7 @@ func PartyHeartbeat(c *gin.Context) {
 			seatsMap[seatKey] = models.PartySeatState{
 				SeatNumber: seat.SeatNumber,
 				Locked:     seat.Locked,
-				GiftCount:  seat.GiftCount,
+				GiftCount:  0,
 			}
 		}
 	}
@@ -1339,6 +1340,7 @@ func PartyHeartbeat(c *gin.Context) {
 	_ = roomRTDBRef.Update(ctx, rtdbUpdates)
 
 	trimOldPartyChat(ctx, roomID, nowMs)
+	trimOldPartyGiftEvents(ctx, roomID, nowMs)
 
 	c.JSON(http.StatusOK, gin.H{
 		"ok":            true,

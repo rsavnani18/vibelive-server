@@ -147,6 +147,10 @@ func main() {
 		api.POST("/party/rotate-zego", handlers.RotatePartyZego)
 		api.GET("/party/nearby", handlers.GetNearbyPartyRooms)
 
+		// Party Gifts (Authoritative CDN Catalog & Atomic Multi-Recipient Sending)
+		api.GET("/gifts/catalog", handlers.GetGiftCatalog)
+		api.POST("/party/gift/send", handlers.SendPartyGift)
+
 		// Direct Messaging (Write-only on Go; reads & read-receipts happen directly via RTDB)
 		api.POST("/messages/send", handlers.SendDirectMessage)
 
