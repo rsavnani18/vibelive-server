@@ -66,7 +66,16 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
-    // 3. Party Rooms: Sabhi writes strictly Go Backend se honge
+    // 3. Official Sellers Collection & Seller Ledger: Strictly Go Backend / Admin Panel only
+    match /sellers/{sellerUid} {
+      allow read, write: if false;
+
+      match /ledger/{txId} {
+        allow read, write: if false;
+      }
+    }
+
+    // 4. Party Rooms: Sabhi writes strictly Go Backend se honge
     // Active users single room doc get kar sakte hain taaki isActive=false hote hi guests instant redirect hon
     match /party_rooms/{roomId} {
       allow get: if isActiveUser();
@@ -77,7 +86,7 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // 4. Default Deny Everything Else
+    // 5. Default Deny Everything Else
     match /{document=**} {
       allow read, write: if false;
     }

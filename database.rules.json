@@ -45,6 +45,21 @@
         ".write": false
       }
     },
+    "system_inbox": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid && root.child('banned_users').child(auth.uid).val() !== true",
+        "unreadCount": {
+          ".write": "auth != null && auth.uid === $uid && root.child('banned_users').child(auth.uid).val() !== true",
+          ".validate": "newData.isNumber() && newData.val() === 0 && data.exists()"
+        }
+      }
+    },
+    "system_messages": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid && root.child('banned_users').child(auth.uid).val() !== true",
+        ".write": false
+      }
+    },
     "party_rooms": {
       "$roomId": {
         ".read": "auth != null && root.child('banned_users').child(auth.uid).val() !== true && (data.child('meta/isActive').val() === true || data.child('meta/ownerUid').val() === auth.uid)",

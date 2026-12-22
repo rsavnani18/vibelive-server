@@ -1,0 +1,40 @@
+[
+  {
+    "id": "starry_love",
+    "name": "Starry Love",
+    "format": "svga",
+    "thumbUrl": "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/starry%20love/starry-love-thumbnail.webp?updatedAt=1797760052596",
+    "mediaUrl": "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/starry%20love/starry-love.svga?updatedAt=1797760070152",
+    "soundUrl": "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/starry%20love/starry-love-sound.mp3?updatedAt=1797760060896",
+    "diamonds": 7000,
+    "opacity": 1.0,
+    "blendMode": "normal",
+    "fit": "contain",
+    "enabled": true
+  },
+  {
+    "id": "sky_love",
+    "name": "Sky Love",
+    "format": "svga",
+    "thumbUrl": "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/sky%20love/sky-love-thumbnail.webp?updatedAt=1797759985163",
+    "mediaUrl": "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/sky%20love/sky-love.svga?updatedAt=1797760003412",
+    "soundUrl": "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/sky%20love/sky-love-sound.mp3?updatedAt=1797760002435",
+    "diamonds": 7000,
+    "opacity": 1.0,
+    "blendMode": "normal",
+    "fit": "contain",
+    "enabled": true
+  },
+  {
+    "id": "heart_hunter",
+    "name": "Heart Hunter",
+    "format": "mp4",
+    "thumbUrl": "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/mp4/heart-hunter-thumbnail.webp",
+    "mediaUrl": "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/mp4/heart-hunter.mp4?updatedAt=1797763529950",
+    "diamonds": 15000,
+    "opacity": 0.82,
+    "blendMode": "normal",
+    "fit": "cover",
+    "enabled": true
+  }
+]

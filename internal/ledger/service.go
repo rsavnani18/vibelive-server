@@ -32,10 +32,11 @@ const (
 
 	// Credits (+)
 	DiamondTxBeansExchange = "beans_exchange" // Converted Beans -> Diamonds
-	DiamondTxGameTip       = "game_tip"       // Lucky Number game seat tip credit
+	DiamondTxGameTip       = "game_tip"       // Game seat tip credit
 	DiamondTxGameWin       = "game_win"       // Game winning credit
 	DiamondTxRewardCredit  = "reward_credit"  // Daily 24h check-in reward or Party time-spend reward
 	DiamondTxAdminCredit   = "admin_credit"   // Admin credit with reason
+	DiamondTxSellerCredit  = "seller_credit"  // Official Diamonds Seller recharge credit
 )
 
 // Bean Ledger Entry Types (Credits & Debits)

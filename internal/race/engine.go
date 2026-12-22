@@ -10,19 +10,20 @@ import (
 )
 
 const (
-	TrackTotalUnits   = 1000 // 100% = 1000 track units
-	MinSegmentPct     = 10
-	MaxSegmentPct     = 80
-	HouseEdge         = 0.08 // 8% house edge -> 92% payout pool
-	MinStandardOdds   = 1.2
-	MaxStandardOdds   = 12.0
-	MinDynamicOdds    = 1.1
-	MaxDynamicOdds    = 15.0
-	WinnerDurationMs  = int64(8500)
-	LaunchLightsMs    = int64(1200)
-	BettingDurationMs = int64(40_000)
-	RacingDurationMs  = LaunchLightsMs + WinnerDurationMs // Instant result the moment winner finishes (9700ms)
-	ResultDurationMs  = int64(6_000)
+	TrackTotalUnits    = 1000 // 100% = 1000 track units
+	MinSegmentPct      = 10
+	MaxSegmentPct      = 80
+	HouseEdge          = 0.08 // 8% house edge strictly on LOSING pool (never cuts winner's principal)
+	MinStandardOdds    = 1.2
+	MaxStandardOdds    = 12.0
+	MinDynamicOdds     = 1.01
+	MaxDynamicOdds     = 15.0
+	WinnerDurationMs   = int64(8500)
+	LaunchPrepBufferMs = int64(400)  // Buffer for commit + RTDB fan-out
+	LaunchLightsMs     = int64(1800) // Red (600ms) -> Yellow (600ms) -> Green (600ms)
+	BettingDurationMs  = int64(40_000)
+	RacingDurationMs   = LaunchPrepBufferMs + LaunchLightsMs + WinnerDurationMs
+	ResultDurationMs   = int64(6_000)
 )
 
 type SegmentSpec struct {
@@ -72,6 +73,10 @@ func roundOneDecimal(val float64) float64 {
 	return math.Round(val*10) / 10
 }
 
+func roundTwoDecimals(val float64) float64 {
+	return math.Round(val*100) / 100
+}
+
 func clampFloat(val, minVal, maxVal float64) float64 {
 	if val < minVal {
 		return minVal
@@ -82,7 +87,6 @@ func clampFloat(val, minVal, maxVal float64) float64 {
 	return val
 }
 
-// pickRandomLengthSplit divides 100% into 3 random segments (each 10%..80%, sum = 100%).
 func pickRandomLengthSplit() [3]int {
 	free := 100 - (MinSegmentPct * 3) // 70%
 	c1 := cryptoInt(free + 1)
@@ -109,7 +113,6 @@ func pickThreeUniqueCars() [3]CarSpec {
 	return [3]CarSpec{AllCars[indices[0]], AllCars[indices[1]], AllCars[indices[2]]}
 }
 
-// rawFinishTime returns total seconds (lengthUnits / speed) for a car on 3 segments.
 func rawFinishTime(carID CarID, roads [3]RoadID, pcts [3]int) float64 {
 	t := 0.0
 	for i := 0; i < 3; i++ {
@@ -118,8 +121,6 @@ func rawFinishTime(carID CarID, roads [3]RoadID, pcts [3]int) float64 {
 	return t
 }
 
-// computeStandardOdds estimates each car's win probability given the 1 revealed road
-// across all 36 combinations of the 2 hidden roads and random length splits.
 func computeStandardOdds(cars [3]CarSpec, revealedSlot int, revealedRoad RoadID) [3]float64 {
 	var wins [3]float64
 	totalSamples := 0.0
@@ -175,16 +176,90 @@ func computeStandardOdds(cars [3]CarSpec, revealedSlot int, revealedRoad RoadID)
 	return odds
 }
 
-// ComputeDynamicOdds calculates live dynamic odds from pool ratios (with safe fallback).
+// ComputeDynamicOdds calculates exact parimutuel multiplier where HouseEdge is taken
+// ONLY from the losing pool — winners ALWAYS get their principal back + proportional losing pool.
 func ComputeDynamicOdds(totalPool, carPool int64, standardOdds float64) float64 {
 	if totalPool <= 0 || carPool <= 0 {
 		return roundOneDecimal(clampFloat(standardOdds, MinStandardOdds, MaxStandardOdds))
 	}
-	raw := (float64(totalPool) * (1.0 - HouseEdge)) / float64(carPool)
-	return roundOneDecimal(clampFloat(raw, MinDynamicOdds, MaxDynamicOdds))
+	losingPool := totalPool - carPool
+	if losingPool <= 0 {
+		return 1.0
+	}
+	distributableProfit := float64(losingPool) * (1.0 - HouseEdge)
+	raw := 1.0 + (distributableProfit / float64(carPool))
+	return roundTwoDecimals(clampFloat(raw, MinDynamicOdds, MaxDynamicOdds))
 }
 
-// GenerateRound creates a fully randomized round with normalized exact physics timings.
+// ComputeExactPayout returns the exact integer payout for a winning bettor:
+// 100% of their own winning-car bet + their proportional share of the losing pool (after HouseEdge).
+func ComputeExactPayout(winBet, totalPool, winCarPool int64) int64 {
+	if winBet <= 0 || winCarPool <= 0 {
+		return 0
+	}
+	losingPool := totalPool - winCarPool
+	if losingPool <= 0 {
+		return winBet
+	}
+	distributableProfit := math.Floor(float64(losingPool) * (1.0 - HouseEdge))
+	profitShare := int64(math.Floor((float64(winBet) * distributableProfit) / float64(winCarPool)))
+	payout := winBet + profitShare
+	maxPayout := int64(math.Floor(float64(winBet) * MaxDynamicOdds))
+	if payout > maxPayout {
+		return maxPayout
+	}
+	return payout
+}
+
+// assignSmartBotTiers mimics real human betting psychology based on the visible road:
+// - High Bet: Fastest car on the revealed road (e.g. Supercar on Highway).
+// - Mid Bet: Usually (~72%) the best counter-terrain hedge (e.g. Monster Truck on Highway in case hidden roads are Potholes/Bumpy).
+// - Jackpot: The remaining car stuck in the middle (e.g. Sports Car).
+func assignSmartBotTiers(cars [3]CarSpec, revealedRoad RoadID, stdOdds [3]float64) [3]bots.OptionTier {
+	order := []int{0, 1, 2}
+	sort.SliceStable(order, func(i, j int) bool {
+		spI := SpeedOnRoad(cars[order[i]].ID, revealedRoad)
+		spJ := SpeedOnRoad(cars[order[j]].ID, revealedRoad)
+		if spI != spJ {
+			return spI > spJ
+		}
+		return stdOdds[order[i]] < stdOdds[order[j]]
+	})
+
+	highIdx := order[0]
+	remA := order[1]
+	remB := order[2]
+
+	isFastRevealed := revealedRoad == RoadExpressway || revealedRoad == RoadHighway
+	counterScore := func(carID CarID) int {
+		if isFastRevealed {
+			return SpeedOnRoad(carID, RoadPotholes) + SpeedOnRoad(carID, RoadBumpy) + SpeedOnRoad(carID, RoadDesert)
+		}
+		return SpeedOnRoad(carID, RoadExpressway) + SpeedOnRoad(carID, RoadHighway)
+	}
+
+	midIdx := remA
+	jackpotIdx := remB
+
+	if cryptoInt(100) < 72 {
+		scoreA := counterScore(cars[remA].ID)
+		scoreB := counterScore(cars[remB].ID)
+		if scoreB > scoreA {
+			midIdx = remB
+			jackpotIdx = remA
+		}
+	} else if stdOdds[remB] < stdOdds[remA] {
+		midIdx = remB
+		jackpotIdx = remA
+	}
+
+	var tiers [3]bots.OptionTier
+	tiers[highIdx] = bots.TierHigh
+	tiers[midIdx] = bots.TierMid
+	tiers[jackpotIdx] = bots.TierJackpot
+	return tiers
+}
+
 func GenerateRound() GeneratedRound {
 	cars := pickThreeUniqueCars()
 
@@ -272,15 +347,7 @@ func GenerateRound() GeneratedRound {
 	}
 
 	stdOdds := computeStandardOdds(cars, revealedSlot, revealedRoad)
-
-	orderIdx := []int{0, 1, 2}
-	sort.SliceStable(orderIdx, func(i, j int) bool {
-		return stdOdds[orderIdx[i]] < stdOdds[orderIdx[j]]
-	})
-	tiers := [3]bots.OptionTier{}
-	tiers[orderIdx[0]] = bots.TierHigh
-	tiers[orderIdx[1]] = bots.TierMid
-	tiers[orderIdx[2]] = bots.TierJackpot
+	tiers := assignSmartBotTiers(cars, revealedRoad, stdOdds)
 
 	carSetups := make([]CarRoundSetup, 3)
 	for i := 0; i < 3; i++ {

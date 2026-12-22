@@ -25,6 +25,8 @@ type User struct {
 	Bio                string     `firestore:"bio" json:"bio"`
 	WalletBalance      int64      `firestore:"walletBalance" json:"walletBalance"`
 	EarningsBalance    int64      `firestore:"earningsBalance" json:"earningsBalance"`
+	IsSeller           bool       `firestore:"isSeller" json:"isSeller"`
+	SellerBalance      int64      `firestore:"sellerBalance" json:"sellerBalance"`
 	TotalSentCoins     int64      `firestore:"totalSentCoins" json:"totalSentCoins"`
 	RichLevel          int        `firestore:"richLevel" json:"richLevel"`
 	TotalReceivedCoins int64      `firestore:"totalReceivedCoins" json:"totalReceivedCoins"`

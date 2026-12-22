@@ -137,6 +137,11 @@ func main() {
 		api.GET("/wallet/beans/ledger", handlers.GetBeansLedger)
 		api.POST("/wallet/beans/exchange", handlers.ExchangeBeans)
 
+		// Official Diamonds Seller Wallet (Strictly Seller-Only, Transfer-Only Balance)
+		api.GET("/seller/ledger", handlers.GetSellerLedger)
+		api.GET("/seller/search", handlers.SellerSearchUser)
+		api.POST("/seller/transfer", handlers.SellerTransferDiamonds)
+
 		// Party Rooms (Serverless-safe lifecycle, room-scoped Zego token, profile snapshot, nearby sorting)
 		api.POST("/party/draft", handlers.SavePartyDraft)
 		api.POST("/party/start", handlers.StartPartyRoom)

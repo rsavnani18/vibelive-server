@@ -22,7 +22,7 @@ const (
 )
 
 type PushPayload struct {
-	Type      string            // "direct_message" | "follower_online" | "party_live" | "daily_reward" | "game_win"
+	Type      string            // "direct_message" | "follower_online" | "party_live" | "daily_reward" | "game_win" | "seller_credit"
 	Title     string            // Sender name or alert title
 	Body      string            // Preview lines
 	Route     string            // Deep-link path inside app e.g. "/messages?to=47785313"
@@ -298,5 +298,24 @@ func SendGameWinReward(winnerUID, gameName string, rewardAmount int64, currencyL
 		Body:      fmt.Sprintf("Congratulations on your win in %s. Rewards added to your balance.", gameName),
 		Route:     "/profile/my-wallet-balance",
 		ChannelID: ChannelRewards,
+	})
+}
+
+// 6. Official Seller Diamonds Credit Notification (Serverless-safe sync delivery)
+func SendSellerDiamondCreditSync(parentCtx context.Context, recipientUID, sellerName, sellerAvatar, messageText string, amount int64) {
+	ctx, cancel := context.WithTimeout(parentCtx, 2500*time.Millisecond)
+	defer cancel()
+
+	SendToUser(ctx, recipientUID, PushPayload{
+		Type:      "seller_credit",
+		Title:     "Diamonds Received!",
+		Body:      strings.TrimSpace(messageText),
+		Route:     "/messages?system=1",
+		ImageURL:  sellerAvatar,
+		ChannelID: ChannelRewards,
+		Data: map[string]string{
+			"sellerUsername": sellerName,
+			"amount":         fmt.Sprintf("%d", amount),
+		},
 	})
 }

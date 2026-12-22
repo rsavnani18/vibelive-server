@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/firestore"
@@ -34,13 +35,36 @@ const (
 	carRaceRTDBHistoryPath   = "games/car_race/history"
 	carRaceMaxHistoryRounds  = 20
 	carRaceMaxHistoryResults = 30
-	carRaceMinBet            = int64(1)
-	carRaceMaxSingleBet      = int64(5_000_000)
+	carRaceMinBet            = int64(100)
+	carRaceMaxSingleBet      = int64(50_000_000) // 5 Crore diamonds max
 
 	// Seat tip distribution rates strictly on winning payout amount (not total bet)
 	carRaceMidBetSeatTipRate  = 0.005  // 0.5% of winning amount
 	carRaceJackpotSeatTipRate = 0.0014 // 0.14% of winning amount
 )
+
+var (
+	rtdbPublishMu       sync.Mutex
+	lastPublishedRound  int64
+	lastPublishedPhase  int
+	lastPublishedUpdate int64
+	lastBotPushRoundID  string
+	lastBotPushTotal    int64
+	lastBotPushCount    int64
+)
+
+func racePhaseRank(phase string) int {
+	switch phase {
+	case "betting":
+		return 0
+	case "racing":
+		return 1
+	case "result":
+		return 2
+	default:
+		return 0
+	}
+}
 
 type CarRaceStatePointer struct {
 	CurrentRoundID string `firestore:"currentRoundId"`
@@ -48,7 +72,6 @@ type CarRaceStatePointer struct {
 	UpdatedAt      int64  `firestore:"updatedAt"`
 }
 
-// CarRaceRoundDoc lives strictly in private Firestore `race_rounds/{roundId}` (default-denied to clients).
 type CarRaceRoundDoc struct {
 	RoundID          string                         `firestore:"roundId"`
 	RoundNumber      int64                          `firestore:"roundNumber"`
@@ -63,22 +86,23 @@ type CarRaceRoundDoc struct {
 	RevealedSlot     int                            `firestore:"revealedSlot"`
 	RevealedRoad     race.RoadID                    `firestore:"revealedRoad"`
 	WinnerCarID      race.CarID                     `firestore:"winnerCarId"`
-	WinnerTier       string                         `firestore:"winnerTier"` // "high" | "mid" | "jackpot"
+	WinnerTier       string                         `firestore:"winnerTier"`
 	WinnerDurationMs int64                          `firestore:"winnerDurationMs"`
 	Tracks           map[string]race.CarTrackTiming `firestore:"tracks"`
 
-	// Live real-user aggregates (separate from bots so concurrent writes never collide)
-	RealParticipants int64            `firestore:"realParticipants"`
-	RealTotalPool    int64            `firestore:"realTotalPool"`
-	RealOptionPools  map[string]int64 `firestore:"realOptionPools"`
+	RealParticipants  int64            `firestore:"realParticipants"`
+	RealTotalPool     int64            `firestore:"realTotalPool"`
+	RealOptionPools   map[string]int64 `firestore:"realOptionPools"`
+	ReactiveLeadCarID string           `firestore:"reactiveLeadCarId,omitempty"`
 
-	// Latest synced bot aggregates
+	// Written ONLY once at betting lock (0 writes during betting!)
 	BotParticipants int64            `firestore:"botParticipants"`
 	BotTotalPool    int64            `firestore:"botTotalPool"`
 	BotOptionPools  map[string]int64 `firestore:"botOptionPools"`
 
 	FinalWinnerOdds float64 `firestore:"finalWinnerOdds"`
 	FinalTotalPool  int64   `firestore:"finalTotalPool"`
+	FinalWinCarPool int64   `firestore:"finalWinCarPool"`
 	FinalBettors    int64   `firestore:"finalBettors"`
 
 	Settling  bool      `firestore:"settling"`
@@ -87,7 +111,6 @@ type CarRaceRoundDoc struct {
 	UpdatedAt time.Time `firestore:"updatedAt"`
 }
 
-// CarRaceUserBetDoc lives in `race_rounds/{roundId}/bets/{uid}` (scales to unlimited players).
 type CarRaceUserBetDoc struct {
 	UID       string           `firestore:"uid"`
 	UserID    string           `firestore:"userId,omitempty"`
@@ -95,14 +118,13 @@ type CarRaceUserBetDoc struct {
 	AvatarUrl string           `firestore:"avatarUrl"`
 	RichLevel int              `firestore:"richLevel"`
 	RoomID    string           `firestore:"roomId,omitempty"`
-	Bets      map[string]int64 `firestore:"bets"` // carId -> total placed diamonds
+	Bets      map[string]int64 `firestore:"bets"`
 	TotalBet  int64            `firestore:"totalBet"`
 	WinAmount int64            `firestore:"winAmount"`
 	Settled   bool             `firestore:"settled"`
 	UpdatedAt time.Time        `firestore:"updatedAt"`
 }
 
-// Public RTDB model written to `games/car_race/current` (hides unrevealed roads during betting!).
 type CarRacePublicCar struct {
 	CarID        race.CarID `json:"carId"`
 	Name         string     `json:"name"`
@@ -135,8 +157,6 @@ type CarRacePublicState struct {
 	UpdatedAtMs       int64                          `json:"updatedAtMs"`
 }
 
-// Public history entry stored in RTDB `games/car_race/history/{roundId}`.
-// Strictly excludes uid/userId so profiles cannot be opened or scraped from leaderboards.
 type CarRaceHistoryEntry struct {
 	Username  string `json:"username"`
 	AvatarUrl string `json:"avatarUrl"`
@@ -200,8 +220,35 @@ func carNameByID(cars []race.CarRoundSetup, id race.CarID) string {
 	return string(id)
 }
 
-// resolveWinnerTier classifies the winning car from final pool sizes:
-// Highest pool -> "high", Middle pool -> "mid", Lowest pool -> "jackpot".
+func buildBotPlanRequest(doc *CarRaceRoundDoc) bots.RoundPlanRequest {
+	opts := make([]bots.OptionSpec, 0, len(doc.Cars))
+	for _, c := range doc.Cars {
+		opts = append(opts, bots.OptionSpec{
+			ID:   string(c.CarID),
+			Tier: c.Tier,
+		})
+	}
+	return bots.RoundPlanRequest{
+		GameID:         carRaceGameID,
+		RoundID:        doc.RoundID,
+		BettingStartMs: doc.BettingStartMs,
+		BettingEndMs:   doc.BettingEndMs,
+		Options:        opts,
+		MinBet:         bots.DefaultBotMinBet,
+		MaxBet:         bots.DefaultBotMaxBet,
+	}
+}
+
+func attachLiveBotsInMemory(doc *CarRaceRoundDoc, nowMs int64) {
+	if doc == nil || doc.Phase != "betting" {
+		return
+	}
+	snap := bots.ComputeLiveSnapshot(buildBotPlanRequest(doc), nowMs, doc.ReactiveLeadCarID)
+	doc.BotParticipants = int64(snap.ParticipantsCount)
+	doc.BotTotalPool = snap.TotalPool
+	doc.BotOptionPools = snap.OptionPools
+}
+
 func resolveWinnerTier(doc *CarRaceRoundDoc) string {
 	type poolRank struct {
 		carID   race.CarID
@@ -278,7 +325,6 @@ func buildPublicCarRaceState(round *CarRaceRoundDoc, nowMs int64) CarRacePublicS
 		UpdatedAtMs:       nowMs,
 	}
 
-	// Reveal secret segments, tracks, and winner ONLY after betting locks
 	if round.Phase == "racing" || round.Phase == "result" {
 		pub.Segments = round.Segments
 		pub.WinnerCarID = round.WinnerCarID
@@ -292,10 +338,34 @@ func buildPublicCarRaceState(round *CarRaceRoundDoc, nowMs int64) CarRacePublicS
 	return pub
 }
 
+// publishCarRaceRTDB strictly prevents older rounds or earlier phases from overwriting newer RTDB state.
 func publishCarRaceRTDB(ctx context.Context, pub CarRacePublicState) {
 	if config.RealtimeDBClient == nil {
 		return
 	}
+
+	pRank := racePhaseRank(pub.Phase)
+
+	rtdbPublishMu.Lock()
+	if pub.RoundNumber < lastPublishedRound {
+		rtdbPublishMu.Unlock()
+		return
+	}
+	if pub.RoundNumber == lastPublishedRound {
+		if pRank < lastPublishedPhase {
+			rtdbPublishMu.Unlock()
+			return
+		}
+		if pRank == lastPublishedPhase && pub.UpdatedAtMs < lastPublishedUpdate {
+			rtdbPublishMu.Unlock()
+			return
+		}
+	}
+	lastPublishedRound = pub.RoundNumber
+	lastPublishedPhase = pRank
+	lastPublishedUpdate = pub.UpdatedAtMs
+	rtdbPublishMu.Unlock()
+
 	if err := config.RealtimeDBClient.NewRef(carRaceRTDBCurrentPath).Set(ctx, pub); err != nil {
 		log.Printf("publishCarRaceRTDB failed (round=%s): %v\n", pub.RoundID, err)
 	}
@@ -330,7 +400,6 @@ func createNextCarRaceRound(ctx context.Context, expectedPrevRoundID string, now
 			return err
 		}
 
-		// Another concurrent instance already advanced the round
 		if ptr.CurrentRoundID != "" && ptr.CurrentRoundID != expectedPrevRoundID {
 			existingID = ptr.CurrentRoundID
 			return nil
@@ -338,13 +407,14 @@ func createNextCarRaceRound(ctx context.Context, expectedPrevRoundID string, now
 
 		nextNum := ptr.RoundNumber + 1
 		now := time.Now().UTC()
+		startNowMs := now.UnixMilli()
 
 		roundDoc := CarRaceRoundDoc{
 			RoundID:          newRoundID,
 			RoundNumber:      nextNum,
 			Phase:            "betting",
-			BettingStartMs:   nowMs,
-			BettingEndMs:     nowMs + race.BettingDurationMs,
+			BettingStartMs:   startNowMs,
+			BettingEndMs:     startNowMs + race.BettingDurationMs,
 			Cars:             gen.Cars,
 			Segments:         gen.Segments,
 			RevealedSlot:     gen.RevealedSlot,
@@ -364,7 +434,7 @@ func createNextCarRaceRound(ctx context.Context, expectedPrevRoundID string, now
 		if err := tx.Set(stateRef, CarRaceStatePointer{
 			CurrentRoundID: newRoundID,
 			RoundNumber:    nextNum,
-			UpdatedAt:      nowMs,
+			UpdatedAt:      startNowMs,
 		}); err != nil {
 			return err
 		}
@@ -386,43 +456,20 @@ func createNextCarRaceRound(ctx context.Context, expectedPrevRoundID string, now
 		if err := snap.DataTo(&doc); err != nil {
 			return nil, false, err
 		}
+		attachLiveBotsInMemory(&doc, time.Now().UTC().UnixMilli())
 		return &doc, false, nil
 	}
 
-	// Build bot schedule immediately (idempotent, ALL active bots scheduled across 40s window)
 	if createdRound != nil {
-		opts := make([]bots.OptionSpec, 0, len(createdRound.Cars))
-		for _, c := range createdRound.Cars {
-			opts = append(opts, bots.OptionSpec{
-				ID:   string(c.CarID),
-				Tier: c.Tier,
-			})
-		}
-		if _, err := bots.EnsureRoundSchedule(ctx, bots.RoundPlanRequest{
-			GameID:         carRaceGameID,
-			RoundID:        createdRound.RoundID,
-			BettingStartMs: createdRound.BettingStartMs,
-			BettingEndMs:   createdRound.BettingEndMs,
-			Options:        opts,
-			MinBet:         100,
-			MaxBet:         15000,
-		}); err != nil {
-			log.Printf("createNextCarRaceRound bot schedule warning (round=%s): %v\n", createdRound.RoundID, err)
-		}
-
-		publishCarRaceRTDB(ctx, buildPublicCarRaceState(createdRound, nowMs))
+		pubNow := time.Now().UTC().UnixMilli()
+		attachLiveBotsInMemory(createdRound, pubNow)
+		publishCarRaceRTDB(ctx, buildPublicCarRaceState(createdRound, pubNow))
 	}
 
 	return createdRound, createdNew, nil
 }
 
 func transitionRoundToRacing(ctx context.Context, roundID string, nowMs int64) (*CarRaceRoundDoc, bool, error) {
-	// Flush all remaining unapplied bot bets before locking odds
-	botSnap, bErr := bots.FinalizeAllBetsBeforeLock(ctx, carRaceGameID, roundID)
-	if bErr != nil && status.Code(bErr) != codes.NotFound {
-		log.Printf("transitionRoundToRacing bot finalize warning (round=%s): %v\n", roundID, bErr)
-	}
-
 	roundRef := config.FirestoreClient.Collection(carRaceRoundsCol).Doc(roundID)
 	var (
 		updatedRound *CarRaceRoundDoc
@@ -443,17 +490,15 @@ func transitionRoundToRacing(ctx context.Context, roundID string, nowMs int64) (
 			return nil
 		}
 
-		if botSnap != nil {
-			doc.BotParticipants = int64(botSnap.ParticipantsCount)
-			doc.BotTotalPool = botSnap.TotalPool
-			doc.BotOptionPools = botSnap.OptionPools
-		}
-		if doc.BotOptionPools == nil {
-			doc.BotOptionPools = map[string]int64{}
-		}
 		if doc.RealOptionPools == nil {
 			doc.RealOptionPools = map[string]int64{}
 		}
+
+		// Compute 100% of participating bots deterministically in RAM (0 Firestore reads/writes!)
+		finalBots := bots.ComputeFinalSnapshot(buildBotPlanRequest(&doc), doc.ReactiveLeadCarID)
+		doc.BotParticipants = int64(finalBots.ParticipantsCount)
+		doc.BotTotalPool = finalBots.TotalPool
+		doc.BotOptionPools = finalBots.OptionPools
 
 		totalPool := doc.RealTotalPool + doc.BotTotalPool
 		totalBettors := doc.RealParticipants + doc.BotParticipants
@@ -470,8 +515,13 @@ func transitionRoundToRacing(ctx context.Context, roundID string, nowMs int64) (
 		finalOdds := race.ComputeDynamicOdds(totalPool, winCarPool, winStdOdds)
 		winnerTier := resolveWinnerTier(&doc)
 
-		raceStartAt := nowMs + race.LaunchLightsMs
-		raceEndAt := nowMs + race.RacingDurationMs
+		lockNowMs := time.Now().UTC().UnixMilli()
+		winDur := doc.WinnerDurationMs
+		if winDur <= 0 {
+			winDur = race.WinnerDurationMs
+		}
+		raceStartAt := lockNowMs + race.LaunchPrepBufferMs + race.LaunchLightsMs
+		raceEndAt := raceStartAt + winDur
 
 		doc.Phase = "racing"
 		doc.RaceStartAtMs = raceStartAt
@@ -479,6 +529,7 @@ func transitionRoundToRacing(ctx context.Context, roundID string, nowMs int64) (
 		doc.WinnerTier = winnerTier
 		doc.FinalWinnerOdds = finalOdds
 		doc.FinalTotalPool = totalPool
+		doc.FinalWinCarPool = winCarPool
 		doc.FinalBettors = totalBettors
 		doc.UpdatedAt = time.Now().UTC()
 
@@ -492,6 +543,7 @@ func transitionRoundToRacing(ctx context.Context, roundID string, nowMs int64) (
 			{Path: "botOptionPools", Value: doc.BotOptionPools},
 			{Path: "finalWinnerOdds", Value: doc.FinalWinnerOdds},
 			{Path: "finalTotalPool", Value: doc.FinalTotalPool},
+			{Path: "finalWinCarPool", Value: doc.FinalWinCarPool},
 			{Path: "finalBettors", Value: doc.FinalBettors},
 			{Path: "updatedAt", Value: doc.UpdatedAt},
 		}); err != nil {
@@ -507,15 +559,12 @@ func transitionRoundToRacing(ctx context.Context, roundID string, nowMs int64) (
 	}
 
 	if didLock && updatedRound != nil {
-		publishCarRaceRTDB(ctx, buildPublicCarRaceState(updatedRound, nowMs))
+		publishCarRaceRTDB(ctx, buildPublicCarRaceState(updatedRound, time.Now().UTC().UnixMilli()))
 	}
 
 	return updatedRound, didLock, nil
 }
 
-// announceAndDistributePartyWin posts a clean win message in the party room's live chat
-// and silently distributes Mid Bet (0.5%) or Jackpot (0.14%) winning-based seat tips
-// ONLY to seated Owner & Guests (even when the winner played from the audience).
 func announceAndDistributePartyWin(
 	ctx context.Context,
 	betDoc CarRaceUserBetDoc,
@@ -535,7 +584,6 @@ func announceAndDistributePartyWin(
 		return
 	}
 
-	// Silent Mid Bet (0.5%) / Jackpot (0.14%) distribution strictly on winning payout `winAmt`
 	var (
 		tipRate   float64
 		tierLabel string
@@ -612,7 +660,6 @@ func announceAndDistributePartyWin(
 		}
 	}
 
-	// Clean live win message in Party Room chat (no Mid Bet / Jackpot / tip text)
 	chatText := fmt.Sprintf(
 		"🏆 %s won %s diamonds on %s in Vibe Race!",
 		betDoc.Username,
@@ -645,7 +692,6 @@ func settleCarRaceRound(ctx context.Context, roundID string, nowMs int64) (*CarR
 		claimWin bool
 	)
 
-	// Atomically claim settlement so concurrent Vercel /tick calls never double-credit payouts
 	txErr := config.FirestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		snap, err := tx.Get(roundRef)
 		if err != nil {
@@ -680,7 +726,16 @@ func settleCarRaceRound(ctx context.Context, roundID string, nowMs int64) (*CarR
 	winOdds := roundDoc.FinalWinnerOdds
 	winName := carNameByID(roundDoc.Cars, roundDoc.WinnerCarID)
 
-	// 1. Settle ALL real user bets idempotently via atomic ledger credits + room chat/tips
+	totalPool := roundDoc.FinalTotalPool
+	if totalPool <= 0 {
+		totalPool = roundDoc.RealTotalPool + roundDoc.BotTotalPool
+	}
+	winCarPool := roundDoc.FinalWinCarPool
+	if winCarPool <= 0 {
+		winCarPool = roundDoc.RealOptionPools[winKey] + roundDoc.BotOptionPools[winKey]
+	}
+
+	// 1. Settle ALL real user bets with EXACT parimutuel losing-pool distribution
 	realResults := make([]CarRaceHistoryEntry, 0, 16)
 	betsIter := roundRef.Collection("bets").Documents(ctx)
 	for {
@@ -697,10 +752,7 @@ func settleCarRaceRound(ctx context.Context, roundID string, nowMs int64) (*CarR
 			continue
 		}
 		winBet := betDoc.Bets[winKey]
-		var winAmt int64
-		if winBet > 0 && winOdds > 0 {
-			winAmt = int64(math.Floor(float64(winBet) * winOdds))
-		}
+		winAmt := race.ComputeExactPayout(winBet, totalPool, winCarPool)
 
 		if !betDoc.Settled {
 			if winAmt > 0 {
@@ -709,7 +761,7 @@ func settleCarRaceRound(ctx context.Context, roundID string, nowMs int64) (*CarR
 					Direction:   "credit",
 					Type:        ledger.DiamondTxGameWin,
 					Title:       fmt.Sprintf("Vibe Race Win: %s", winName),
-					Subtitle:    fmt.Sprintf("Round #%d • %.1fx", roundDoc.RoundNumber, winOdds),
+					Subtitle:    fmt.Sprintf("Round #%d • %.2fx", roundDoc.RoundNumber, winOdds),
 					Amount:      winAmt,
 					ReferenceID: fmt.Sprintf("racewin_%s_%s", roundID, betDoc.UID),
 					Meta: map[string]string{
@@ -717,7 +769,7 @@ func settleCarRaceRound(ctx context.Context, roundID string, nowMs int64) (*CarR
 						"roundId":  roundID,
 						"carId":    winKey,
 						"tier":     roundDoc.WinnerTier,
-						"odds":     fmt.Sprintf("%.1f", winOdds),
+						"odds":     fmt.Sprintf("%.2f", winOdds),
 						"totalBet": fmt.Sprintf("%d", betDoc.TotalBet),
 					},
 				})
@@ -725,7 +777,13 @@ func settleCarRaceRound(ctx context.Context, roundID string, nowMs int64) (*CarR
 					log.Printf("settleCarRaceRound payout failed (round=%s, uid=%s): %v\n", roundID, betDoc.UID, creditErr)
 				}
 
-				announceAndDistributePartyWin(ctx, betDoc, roundDoc, winName, winAmt, nowMs)
+				bdCopy := betDoc
+				rdCopy := *roundDoc
+				go func() {
+					bgCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+					defer cancel()
+					announceAndDistributePartyWin(bgCtx, bdCopy, &rdCopy, winName, winAmt, time.Now().UTC().UnixMilli())
+				}()
 			}
 			_, _ = bSnap.Ref.Update(ctx, []firestore.Update{
 				{Path: "winAmount", Value: winAmt},
@@ -744,13 +802,39 @@ func settleCarRaceRound(ctx context.Context, roundID string, nowMs int64) (*CarR
 	}
 	betsIter.Stop()
 
-	// 2. Settle ALL bots (real wallet deductions/credits in Firestore `game_bots`)
-	botResults, _, botErr := bots.SettleRound(ctx, carRaceGameID, roundID, winKey, winOdds)
-	if botErr != nil {
-		log.Printf("settleCarRaceRound bots failed (round=%s): %v\n", roundID, botErr)
+	// 2. Publish Result IMMEDIATELY (0 Firestore bot writes!)
+	settleNowMs := time.Now().UTC().UnixMilli()
+	resultEndAt := settleNowMs + race.ResultDurationMs
+	roundDoc.Phase = "result"
+	roundDoc.ResultEndAtMs = resultEndAt
+	roundDoc.Settling = false
+	roundDoc.Settled = true
+	roundDoc.UpdatedAt = time.Now().UTC()
+
+	if _, err := roundRef.Update(ctx, []firestore.Update{
+		{Path: "phase", Value: "result"},
+		{Path: "winnerTier", Value: roundDoc.WinnerTier},
+		{Path: "resultEndAtMs", Value: resultEndAt},
+		{Path: "settling", Value: false},
+		{Path: "settled", Value: true},
+		{Path: "updatedAt", Value: roundDoc.UpdatedAt},
+	}); err != nil {
+		log.Printf("settleCarRaceRound round update failed (round=%s): %v\n", roundID, err)
 	}
 
-	// 3. Build history list (keep real players + top/mixed bot entries showing BetAmount & WinAmount)
+	publishCarRaceRTDB(ctx, buildPublicCarRaceState(roundDoc, settleNowMs))
+
+	// 3. Compute bot history results in RAM & push to RTDB asynchronously
+	botResults := bots.ComputeRoundResults(
+		buildBotPlanRequest(roundDoc),
+		roundDoc.ReactiveLeadCarID,
+		winKey,
+		totalPool,
+		winCarPool,
+		race.HouseEdge,
+		race.MaxDynamicOdds,
+	)
+
 	combined := make([]CarRaceHistoryEntry, 0, len(realResults)+len(botResults))
 	combined = append(combined, realResults...)
 	for _, br := range botResults {
@@ -772,27 +856,7 @@ func settleCarRaceRound(ctx context.Context, roundID string, nowMs int64) (*CarR
 		combined = combined[:carRaceMaxHistoryResults]
 	}
 
-	resultEndAt := nowMs + race.ResultDurationMs
-	roundDoc.Phase = "result"
-	roundDoc.ResultEndAtMs = resultEndAt
-	roundDoc.Settling = false
-	roundDoc.Settled = true
-	roundDoc.UpdatedAt = time.Now().UTC()
-
-	if _, err := roundRef.Update(ctx, []firestore.Update{
-		{Path: "phase", Value: "result"},
-		{Path: "winnerTier", Value: roundDoc.WinnerTier},
-		{Path: "resultEndAtMs", Value: resultEndAt},
-		{Path: "settling", Value: false},
-		{Path: "settled", Value: true},
-		{Path: "updatedAt", Value: roundDoc.UpdatedAt},
-	}); err != nil {
-		log.Printf("settleCarRaceRound round update failed (round=%s): %v\n", roundID, err)
-	}
-
-	// Push public result state + history entry (trimming older than 20 rounds)
-	publishCarRaceRTDB(ctx, buildPublicCarRaceState(roundDoc, nowMs))
-	writeCarRaceHistoryAndTrim(ctx, CarRaceHistoryRound{
+	histEntry := CarRaceHistoryRound{
 		RoundID:           roundDoc.RoundID,
 		RoundNumber:       roundDoc.RoundNumber,
 		WinnerCarID:       roundDoc.WinnerCarID,
@@ -801,12 +865,16 @@ func settleCarRaceRound(ctx context.Context, roundID string, nowMs int64) (*CarR
 		WinnerOdds:        winOdds,
 		Segments:          roundDoc.Segments,
 		ParticipantsCount: roundDoc.FinalBettors,
-		TotalPool:         roundDoc.FinalTotalPool,
-		SettledAtMs:       nowMs,
+		TotalPool:         totalPool,
+		SettledAtMs:       settleNowMs,
 		Results:           combined,
-	})
+	}
+	go func(entry CarRaceHistoryRound) {
+		bgCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		writeCarRaceHistoryAndTrim(bgCtx, entry)
+	}(histEntry)
 
-	bots.CleanupOldSchedule(ctx, carRaceGameID, roundID)
 	return roundDoc, nil
 }
 
@@ -892,24 +960,22 @@ func advanceCarRaceStateMachine(ctx context.Context) (*CarRaceRoundDoc, error) {
 			return lockedDoc, nil
 		}
 
-		botSnap, bErr := bots.AdvanceDueBets(ctx, carRaceGameID, doc.RoundID, nowMs)
-		if bErr == nil && botSnap != nil {
-			changed := len(botSnap.NewlyFired) > 0 ||
-				int64(botSnap.ParticipantsCount) != doc.BotParticipants ||
-				botSnap.TotalPool != doc.BotTotalPool
+		// Compute bots in RAM and push ONLY to RTDB (ZERO Firestore writes during betting!)
+		attachLiveBotsInMemory(&doc, nowMs)
 
-			if changed {
-				doc.BotParticipants = int64(botSnap.ParticipantsCount)
-				doc.BotTotalPool = botSnap.TotalPool
-				doc.BotOptionPools = botSnap.OptionPools
-				_, _ = config.FirestoreClient.Collection(carRaceRoundsCol).Doc(doc.RoundID).Update(ctx, []firestore.Update{
-					{Path: "botParticipants", Value: doc.BotParticipants},
-					{Path: "botTotalPool", Value: doc.BotTotalPool},
-					{Path: "botOptionPools", Value: doc.BotOptionPools},
-					{Path: "updatedAt", Value: time.Now().UTC()},
-				})
-				publishCarRaceRTDB(ctx, buildPublicCarRaceState(&doc, nowMs))
-			}
+		rtdbPublishMu.Lock()
+		changed := doc.RoundID != lastBotPushRoundID ||
+			doc.BotTotalPool != lastBotPushTotal ||
+			doc.BotParticipants != lastBotPushCount
+		if changed {
+			lastBotPushRoundID = doc.RoundID
+			lastBotPushTotal = doc.BotTotalPool
+			lastBotPushCount = doc.BotParticipants
+		}
+		rtdbPublishMu.Unlock()
+
+		if changed {
+			publishCarRaceRTDB(ctx, buildPublicCarRaceState(&doc, time.Now().UTC().UnixMilli()))
 		}
 		return &doc, nil
 
@@ -939,23 +1005,25 @@ func advanceCarRaceStateMachine(ctx context.Context) (*CarRaceRoundDoc, error) {
 	}
 }
 
-func loadUserRoundBets(ctx context.Context, roundID, uid string) map[string]int64 {
+func loadUserRoundBetInfo(ctx context.Context, roundID, uid string) (map[string]int64, int64) {
 	result := map[string]int64{}
 	if roundID == "" || uid == "" {
-		return result
+		return result, 0
 	}
 	snap, err := config.FirestoreClient.Collection(carRaceRoundsCol).Doc(roundID).Collection("bets").Doc(uid).Get(ctx)
 	if err != nil || !snap.Exists() {
-		return result
+		return result, 0
 	}
 	var doc CarRaceUserBetDoc
-	if err := snap.DataTo(&doc); err != nil || doc.Bets == nil {
-		return result
+	if err := snap.DataTo(&doc); err != nil {
+		return result, 0
 	}
-	return doc.Bets
+	if doc.Bets != nil {
+		result = doc.Bets
+	}
+	return result, doc.WinAmount
 }
 
-// GET /api/v1/games/car-race/state (Protected)
 func GetCarRaceState(c *gin.Context) {
 	if config.FirestoreClient == nil || config.RealtimeDBClient == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Game service unavailable"})
@@ -976,17 +1044,17 @@ func GetCarRaceState(c *gin.Context) {
 
 	nowMs := time.Now().UTC().UnixMilli()
 	pub := buildPublicCarRaceState(doc, nowMs)
-	myBets := loadUserRoundBets(ctx, doc.RoundID, user.UID)
+	myBets, myWinAmount := loadUserRoundBetInfo(ctx, doc.RoundID, user.UID)
 
 	c.JSON(http.StatusOK, gin.H{
 		"state":         pub,
 		"walletBalance": user.WalletBalance,
 		"myBets":        myBets,
+		"myWinAmount":   myWinAmount,
 		"serverTimeMs":  nowMs,
 	})
 }
 
-// POST /api/v1/games/car-race/tick (Protected - Vercel serverless round ticker)
 func TickCarRace(c *gin.Context) {
 	if config.FirestoreClient == nil || config.RealtimeDBClient == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Game service unavailable"})
@@ -1015,7 +1083,6 @@ func TickCarRace(c *gin.Context) {
 	})
 }
 
-// POST /api/v1/games/car-race/bet (Protected - Atomic multi-car bet deduction with idempotency)
 func PlaceCarRaceBet(c *gin.Context) {
 	if config.FirestoreClient == nil || config.RealtimeDBClient == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "Game service unavailable"})
@@ -1060,16 +1127,20 @@ func PlaceCarRaceBet(c *gin.Context) {
 		if amt <= 0 {
 			continue
 		}
-		if amt < carRaceMinBet || amt > carRaceMaxSingleBet {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid bet amount"})
+		if amt > carRaceMaxSingleBet {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "Maximum bet is 5,00,00,000 diamonds"})
 			return
 		}
 		cleanBets[string(cid)] += amt
 		totalBet += amt
 	}
 
-	if totalBet <= 0 || len(cleanBets) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "Select at least one car and bet amount"})
+	if len(cleanBets) == 0 || totalBet < carRaceMinBet {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Minimum bet is 100 diamonds"})
+		return
+	}
+	if totalBet > carRaceMaxSingleBet {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Maximum bet is 5,00,00,000 diamonds"})
 		return
 	}
 
@@ -1096,7 +1167,6 @@ func PlaceCarRaceBet(c *gin.Context) {
 	)
 
 	txErr := config.FirestoreClient.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
-		// 1. ALL READS FIRST
 		refSnap, rErr := tx.Get(refDocRef)
 		if rErr == nil && refSnap.Exists() {
 			return errDuplicate
@@ -1149,7 +1219,6 @@ func PlaceCarRaceBet(c *gin.Context) {
 			return bErr
 		}
 
-		// 2. ALL WRITES
 		now := time.Now().UTC()
 		nextWallet := curWallet - totalBet
 
@@ -1230,12 +1299,28 @@ func PlaceCarRaceBet(c *gin.Context) {
 		for cid, amt := range cleanBets {
 			roundDoc.RealOptionPools[cid] += amt
 		}
+
+		// Record real-user leader BEFORE final 12s wave starts so late bots react organically (0 extra writes!)
+		if nowMs < roundDoc.BettingEndMs-bots.ReactiveWaveCutoffMs {
+			var leadCar string
+			var leadAmt int64
+			for cid, amt := range roundDoc.RealOptionPools {
+				if amt > leadAmt {
+					leadAmt = amt
+					leadCar = cid
+				}
+			}
+			if leadCar != "" {
+				roundDoc.ReactiveLeadCarID = leadCar
+			}
+		}
 		roundDoc.UpdatedAt = now
 
 		if err := tx.Update(roundRef, []firestore.Update{
 			{Path: "realParticipants", Value: roundDoc.RealParticipants},
 			{Path: "realTotalPool", Value: roundDoc.RealTotalPool},
 			{Path: "realOptionPools", Value: roundDoc.RealOptionPools},
+			{Path: "reactiveLeadCarId", Value: roundDoc.ReactiveLeadCarID},
 			{Path: "updatedAt", Value: now},
 		}); err != nil {
 			return err
@@ -1264,8 +1349,13 @@ func PlaceCarRaceBet(c *gin.Context) {
 		return
 	}
 
+	doneNowMs := time.Now().UTC().UnixMilli()
+	var pubState *CarRacePublicState
 	if updatedRound != nil {
-		publishCarRaceRTDB(ctx, buildPublicCarRaceState(updatedRound, nowMs))
+		attachLiveBotsInMemory(updatedRound, doneNowMs)
+		pub := buildPublicCarRaceState(updatedRound, doneNowMs)
+		publishCarRaceRTDB(ctx, pub)
+		pubState = &pub
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -1274,11 +1364,11 @@ func PlaceCarRaceBet(c *gin.Context) {
 		"totalBet":      totalBet,
 		"walletBalance": finalWallet,
 		"myBets":        updatedMyBets,
-		"serverTimeMs":  nowMs,
+		"state":         pubState,
+		"serverTimeMs":  doneNowMs,
 	})
 }
 
-// GET /api/v1/games/car-race/history (Protected - Last 20 completed rounds)
 func GetCarRaceHistory(c *gin.Context) {
 	if config.RealtimeDBClient == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "History service unavailable"})

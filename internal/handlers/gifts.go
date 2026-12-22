@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"cloud.google.com/go/firestore"
@@ -24,22 +25,8 @@ import (
 
 const (
 	partyGiftMaxRecipients  = 8
-	partyGiftEventRetention = int64(2 * 60 * 1000)
-	partyGiftMaxTrimBatch   = 120
+	partyGiftEventRetention = int64(60 * 1000) // Auto-clear stale active gift after 60s on heartbeat
 )
-
-type PartyGiftCatalogItem struct {
-	ID        string  `json:"id"`
-	Name      string  `json:"name"`
-	Format    string  `json:"format"` // "svga" | "mp4"
-	ThumbURL  string  `json:"thumbUrl"`
-	MediaURL  string  `json:"mediaUrl"`
-	SoundURL  string  `json:"soundUrl,omitempty"`
-	Diamonds  int64   `json:"diamonds"`
-	Opacity   float64 `json:"opacity"`
-	BlendMode string  `json:"blendMode"` // "normal" | "screen"
-	Fit       string  `json:"fit"`       // "cover" | "contain"
-}
 
 type PartyGiftEvent struct {
 	EventID         string   `json:"eventId"`
@@ -62,55 +49,6 @@ type PartyGiftEvent struct {
 	RecipientNames  []string `json:"recipientNames"`
 	RecipientCount  int      `json:"recipientCount"`
 	CreatedAt       int64    `json:"createdAt"`
-}
-
-// Authoritative server-side Gift Catalog (CDN-hosted assets, no category/premium tags)
-var partyGiftCatalog = []PartyGiftCatalogItem{
-	{
-		ID:        "starry_love",
-		Name:      "Starry Love",
-		Format:    "svga",
-		ThumbURL:  "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/starry%20love/starry-love-thumbnail.webp?updatedAt=1797760052596",
-		MediaURL:  "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/starry%20love/starry-love.svga?updatedAt=1797760070152",
-		SoundURL:  "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/starry%20love/starry-love-sound.mp3?updatedAt=1797760060896",
-		Diamonds:  7000,
-		Opacity:   1.0,
-		BlendMode: "normal",
-		Fit:       "contain",
-	},
-	{
-		ID:        "sky_love",
-		Name:      "Sky Love",
-		Format:    "svga",
-		ThumbURL:  "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/sky%20love/sky-love-thumbnail.webp?updatedAt=1797759985163",
-		MediaURL:  "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/sky%20love/sky-love.svga?updatedAt=1797760003412",
-		SoundURL:  "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/sky%20love/sky-love-sound.mp3?updatedAt=1797760002435",
-		Diamonds:  7000,
-		Opacity:   1.0,
-		BlendMode: "normal",
-		Fit:       "contain",
-	},
-	{
-		ID:        "heart_hunter",
-		Name:      "Heart Hunter",
-		Format:    "mp4",
-		ThumbURL:  "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/mp4/heart-hunter-thumbnail.webp",
-		MediaURL:  "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/mp4/heart-hunter.mp4?updatedAt=1797763529950",
-		Diamonds:  15000,
-		Opacity:   0.82,
-		BlendMode: "normal",
-		Fit:       "cover",
-	},
-}
-
-func findPartyGift(id string) (PartyGiftCatalogItem, bool) {
-	cleanID := strings.TrimSpace(id)
-	for _, g := range partyGiftCatalog {
-		if g.ID == cleanID {
-			return g, true
-		}
-	}
-	return PartyGiftCatalogItem{}, false
 }
 
 func generateGiftEventID() string {
@@ -150,24 +88,20 @@ func readFirestoreInt64(data map[string]interface{}, key string) int64 {
 	}
 }
 
+// trimOldPartyGiftEvents clears the single live gift slot if it is older than 60s.
 func trimOldPartyGiftEvents(ctx context.Context, roomID string, nowMs int64) {
 	if config.RealtimeDBClient == nil {
 		return
 	}
-	cutoffMs := nowMs - partyGiftEventRetention
-	eventsRef := config.RealtimeDBClient.NewRef("party_rooms/" + roomID + "/gift_events")
-
-	nodes, err := eventsRef.OrderByChild("createdAt").EndAt(cutoffMs).LimitToFirst(partyGiftMaxTrimBatch).GetOrdered(ctx)
-	if err != nil || len(nodes) == 0 {
+	curRef := config.RealtimeDBClient.NewRef("party_rooms/" + roomID + "/gift_events/current")
+	var cur PartyGiftEvent
+	if err := curRef.Get(ctx, &cur); err != nil || cur.EventID == "" {
 		return
 	}
-
-	deletes := make(map[string]interface{}, len(nodes))
-	for _, n := range nodes {
-		deletes[n.Key()] = nil
-	}
-	if err := eventsRef.Update(ctx, deletes); err != nil {
-		log.Printf("trimOldPartyGiftEvents delete failed (roomId=%s): %v\n", roomID, err)
+	if cur.CreatedAt > 0 && nowMs-cur.CreatedAt > partyGiftEventRetention {
+		if err := curRef.Set(ctx, nil); err != nil {
+			log.Printf("trimOldPartyGiftEvents clear failed (roomId=%s): %v\n", roomID, err)
+		}
 	}
 }
 
@@ -184,7 +118,7 @@ func GetGiftCatalog(c *gin.Context) {
 	})
 }
 
-// POST /api/v1/party/gift/send (Protected - Atomic diamonds debit, beans credit, 1 animation event & per-recipient chat messages)
+// POST /api/v1/party/gift/send (Protected - Atomic diamonds debit, beans credit, instant RTDB broadcast)
 func SendPartyGift(c *gin.Context) {
 	if config.FirestoreClient == nil || config.RealtimeDBClient == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database services unavailable"})
@@ -223,7 +157,6 @@ func SendPartyGift(c *gin.Context) {
 		return
 	}
 
-	// Deduplicate recipients and strictly forbid self-gifting
 	uniqueUIDs := make([]string, 0, len(req.RecipientUIDs))
 	seenUID := make(map[string]bool, len(req.RecipientUIDs))
 	for _, rawUID := range req.RecipientUIDs {
@@ -524,96 +457,117 @@ func SendPartyGift(c *gin.Context) {
 		return
 	}
 
-	nowMs := now.UnixMilli()
-
-	// Refresh names from authoritative Firestore snapshots
+	nowMs := time.Now().UTC().UnixMilli()
 	for i, rec := range recipients {
 		recipientNames[i] = rec.Username
 	}
 
-	// 1. Atomically increment each recipient's seat giftCount ONLY if the same user is still on that seat
+	// 1. BROADCAST LIVE GIFT FIRST with RTDB native server timestamp (zero clock skew, instant User A -> User B sync!)
+	// Single overwrite slot `gift_events/current` guarantees:
+	// - Instant interrupt when a 2nd gift is sent
+	// - Exact mid-animation playback sync for users joining mid-gift
+	eventID := generateGiftEventID()
+	giftEventPayload := map[string]interface{}{
+		"eventId":         eventID,
+		"sessionId":       activeSessionID,
+		"giftId":          gift.ID,
+		"giftName":        gift.Name,
+		"format":          gift.Format,
+		"thumbUrl":        gift.ThumbURL,
+		"mediaUrl":        gift.MediaURL,
+		"diamonds":        gift.Diamonds,
+		"totalDiamonds":   totalCost,
+		"opacity":         gift.Opacity,
+		"blendMode":       gift.BlendMode,
+		"fit":             gift.Fit,
+		"senderUid":       sender.UID,
+		"senderName":      senderName,
+		"senderAvatarUrl": senderAvatar,
+		"recipientUids":   recipientUIDs,
+		"recipientNames":  recipientNames,
+		"recipientCount":  len(recipients),
+		"createdAt":       map[string]interface{}{".sv": "timestamp"},
+	}
+	if gift.SoundURL != "" {
+		giftEventPayload["soundUrl"] = gift.SoundURL
+	}
+
+	if err := roomRTDBRef.Child("gift_events/current").Set(ctx, giftEventPayload); err != nil {
+		log.Printf("SendPartyGift RTDB gift_events/current set failed (roomId=%s): %v\n", roomID, err)
+	}
+
+	// 2. Run seat counters, level sync, and chat pushes concurrently (fast & Vercel serverless-safe)
+	var wg sync.WaitGroup
+
+	// 2A. Atomically increment each recipient's seat giftCount
 	for _, rec := range recipients {
 		targetRec := rec
-		seatRef := roomRTDBRef.Child("seats/" + targetRec.SeatKey)
-		if err := seatRef.Transaction(ctx, func(tn db.TransactionNode) (interface{}, error) {
-			var seat map[string]interface{}
-			if err := tn.Unmarshal(&seat); err != nil || seat == nil {
-				return nil, nil
-			}
-			curUID, _ := seat["uid"].(string)
-			if curUID != targetRec.UID {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			seatRef := roomRTDBRef.Child("seats/" + targetRec.SeatKey)
+			if err := seatRef.Transaction(ctx, func(tn db.TransactionNode) (interface{}, error) {
+				var seat map[string]interface{}
+				if err := tn.Unmarshal(&seat); err != nil || seat == nil {
+					return nil, nil
+				}
+				curUID, _ := seat["uid"].(string)
+				if curUID != targetRec.UID {
+					return seat, nil
+				}
+				curGift := readFirestoreInt64(seat, "giftCount")
+				seat["giftCount"] = curGift + gift.Diamonds
+				seat["charmLevel"] = targetRec.NewCharm
 				return seat, nil
+			}); err != nil {
+				log.Printf("SendPartyGift seat giftCount tx failed (roomId=%s, seat=%s): %v\n", roomID, targetRec.SeatKey, err)
 			}
-			curGift := readFirestoreInt64(seat, "giftCount")
-			seat["giftCount"] = curGift + gift.Diamonds
-			seat["charmLevel"] = targetRec.NewCharm
-			return seat, nil
-		}); err != nil {
-			log.Printf("SendPartyGift seat giftCount tx failed (roomId=%s, seat=%s): %v\n", roomID, targetRec.SeatKey, err)
-		}
+		}()
 	}
 
-	// Keep RTDB profile snapshot levels in sync
-	levelUpdates := map[string]interface{}{
-		"profiles/" + sender.UID + "/richLevel": finalRichLevel,
-	}
-	if senderSeat, seated := uidToSeat[sender.UID]; seated {
-		levelUpdates["seats/"+senderSeat.SeatKey+"/richLevel"] = finalRichLevel
-	}
-	for _, rec := range recipients {
-		levelUpdates["profiles/"+rec.UID+"/charmLevel"] = rec.NewCharm
-	}
-	_ = roomRTDBRef.Update(ctx, levelUpdates)
-
-	// 2. Broadcast ONE animation event for the room (even when multiple recipients are selected)
-	eventID := generateGiftEventID()
-	giftEvent := PartyGiftEvent{
-		EventID:         eventID,
-		SessionID:       activeSessionID,
-		GiftID:          gift.ID,
-		GiftName:        gift.Name,
-		Format:          gift.Format,
-		ThumbURL:        gift.ThumbURL,
-		MediaURL:        gift.MediaURL,
-		SoundURL:        gift.SoundURL,
-		Diamonds:        gift.Diamonds,
-		TotalDiamonds:   totalCost,
-		Opacity:         gift.Opacity,
-		BlendMode:       gift.BlendMode,
-		Fit:             gift.Fit,
-		SenderUID:       sender.UID,
-		SenderName:      senderName,
-		SenderAvatarURL: senderAvatar,
-		RecipientUIDs:   recipientUIDs,
-		RecipientNames:  recipientNames,
-		RecipientCount:  len(recipients),
-		CreatedAt:       nowMs,
-	}
-	if _, err := roomRTDBRef.Child("gift_events").Push(ctx, giftEvent); err != nil {
-		log.Printf("SendPartyGift RTDB gift_events push failed (roomId=%s): %v\n", roomID, err)
-	}
-
-	// 3. Push SEPARATE chat messages for each recipient
-	chatRef := roomRTDBRef.Child("chat")
-	for i, rec := range recipients {
-		chatMsg := models.PartyChatMessage{
-			Type:            "gift",
-			SessionID:       activeSessionID,
-			SenderUID:       sender.UID,
-			SenderUserID:    sender.UserID,
-			SenderName:      senderName,
-			SenderRichLevel: finalRichLevel,
-			Text:            fmt.Sprintf("%s sent %s to %s", senderName, gift.Name, rec.Username),
-			GiftName:        gift.Name,
-			GiftCount:       1,
-			GiftCoins:       gift.Diamonds,
-			TargetName:      rec.Username,
-			CreatedAt:       nowMs + int64(i),
+	// 2B. Keep RTDB profile snapshot levels in sync
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		levelUpdates := map[string]interface{}{
+			"profiles/" + sender.UID + "/richLevel": finalRichLevel,
 		}
-		if _, err := chatRef.Push(ctx, chatMsg); err != nil {
-			log.Printf("SendPartyGift RTDB chat push failed (roomId=%s, target=%s): %v\n", roomID, rec.UID, err)
+		if senderSeat, seated := uidToSeat[sender.UID]; seated {
+			levelUpdates["seats/"+senderSeat.SeatKey+"/richLevel"] = finalRichLevel
 		}
-	}
+		for _, rec := range recipients {
+			levelUpdates["profiles/"+rec.UID+"/charmLevel"] = rec.NewCharm
+		}
+		_ = roomRTDBRef.Update(ctx, levelUpdates)
+	}()
+
+	// 2C. Push separate gift chat messages for each recipient (using RTDB server timestamp)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		chatRef := roomRTDBRef.Child("chat")
+		for _, rec := range recipients {
+			chatPayload := map[string]interface{}{
+				"type":            "gift",
+				"sessionId":       activeSessionID,
+				"senderUid":       sender.UID,
+				"senderUserId":    sender.UserID,
+				"senderName":      senderName,
+				"senderRichLevel": finalRichLevel,
+				"text":            fmt.Sprintf("%s sent %s to %s", senderName, gift.Name, rec.Username),
+				"giftName":        gift.Name,
+				"giftCount":       1,
+				"giftCoins":       gift.Diamonds,
+				"targetName":      rec.Username,
+				"createdAt":       map[string]interface{}{".sv": "timestamp"},
+			}
+			if _, err := chatRef.Push(ctx, chatPayload); err != nil {
+				log.Printf("SendPartyGift RTDB chat push failed (roomId=%s, target=%s): %v\n", roomID, rec.UID, err)
+			}
+		}
+	}()
+
+	wg.Wait()
 
 	c.JSON(http.StatusOK, gin.H{
 		"ok":             true,
