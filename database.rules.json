@@ -6,12 +6,6 @@
       ".read": false,
       ".write": false
     },
-    "games": {
-      "car_race": {
-        ".read": "auth != null && root.child('banned_users').child(auth.uid).val() !== true",
-        ".write": false
-      }
-    },
     "presence": {
       "$uid": {
         ".read": "auth != null && auth.uid === $uid && root.child('banned_users').child(auth.uid).val() !== true",

@@ -119,9 +119,11 @@ func main() {
 		api.PATCH("/user/mpin/toggle", handlers.ToggleMPIN)
 		api.GET("/user/levels", handlers.GetUserLevels)
 
-		// User Search, Public Profile, Block/Report & Paginated Social Lists
+		// User Search, Public Profile, Gift Wall, Star Fans, Block/Report & Paginated Social Lists
 		api.GET("/users/search", handlers.SearchUserByID)
 		api.GET("/users/profile/:userId", handlers.GetPublicUserProfile)
+		api.GET("/users/profile/:userId/gifts", handlers.GetUserGiftWall)
+		api.GET("/users/profile/:userId/star-fans", handlers.GetUserStarFans)
 		api.GET("/users/friends", handlers.GetFriendsList)
 		api.GET("/users/following", handlers.GetFollowingList)
 		api.GET("/users/followers", handlers.GetFollowersList)
@@ -155,12 +157,6 @@ func main() {
 		// Party Gifts (Authoritative CDN Catalog & Atomic Multi-Recipient Sending)
 		api.GET("/gifts/catalog", handlers.GetGiftCatalog)
 		api.POST("/party/gift/send", handlers.SendPartyGift)
-
-		// Games — Vibe Race (Serverless-safe Car Race + Reusable Bot Engine)
-		api.GET("/games/car-race/state", handlers.GetCarRaceState)
-		api.POST("/games/car-race/tick", handlers.TickCarRace)
-		api.POST("/games/car-race/bet", handlers.PlaceCarRaceBet)
-		api.GET("/games/car-race/history", handlers.GetCarRaceHistory)
 
 		// Direct Messaging (Write-only on Go; reads & read-receipts happen directly via RTDB)
 		api.POST("/messages/send", handlers.SendDirectMessage)

@@ -119,3 +119,24 @@ func formatRemainingDuration(d time.Duration) string {
 	}
 	return fmt.Sprintf("%d second(s)", seconds)
 }
+
+func formatRaceNumber(n int64) string {
+	if n < 0 {
+		return "-" + formatRaceNumber(-n)
+	}
+	s := fmt.Sprintf("%d", n)
+	if len(s) <= 3 {
+		return s
+	}
+	last3 := s[len(s)-3:]
+	rest := s[:len(s)-3]
+	var parts []string
+	for len(rest) > 2 {
+		parts = append([]string{rest[len(rest)-2:]}, parts...)
+		rest = rest[:len(rest)-2]
+	}
+	if rest != "" {
+		parts = append([]string{rest}, parts...)
+	}
+	return strings.Join(parts, ",") + "," + last3
+}

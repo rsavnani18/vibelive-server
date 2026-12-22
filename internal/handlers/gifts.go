@@ -118,7 +118,7 @@ func GetGiftCatalog(c *gin.Context) {
 	})
 }
 
-// POST /api/v1/party/gift/send (Protected - Atomic diamonds debit, beans credit, instant RTDB broadcast)
+// POST /api/v1/party/gift/send (Protected - Atomic diamonds debit, beans credit, Gift Wall & Star Fans update, instant RTDB broadcast)
 func SendPartyGift(c *gin.Context) {
 	if config.FirestoreClient == nil || config.RealtimeDBClient == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Database services unavailable"})
@@ -304,6 +304,12 @@ func SendPartyGift(c *gin.Context) {
 
 		recRefs := make([]*firestore.DocumentRef, len(recipients))
 		recSnaps := make([]*firestore.DocumentSnapshot, len(recipients))
+		recGiftRefs := make([]*firestore.DocumentRef, len(recipients))
+		recGiftCounts := make([]int64, len(recipients))
+		recFanRefs := make([]*firestore.DocumentRef, len(recipients))
+		recFanDiamonds := make([]int64, len(recipients))
+		recFanGifts := make([]int64, len(recipients))
+
 		for i, rec := range recipients {
 			recRefs[i] = config.FirestoreClient.Collection("users").Doc(rec.UID)
 			snap, sErr := tx.Get(recRefs[i])
@@ -314,6 +320,24 @@ func SendPartyGift(c *gin.Context) {
 				return sErr
 			}
 			recSnaps[i] = snap
+
+			// Read recipient's existing gift wall counter for this gift
+			recGiftRefs[i] = recRefs[i].Collection("received_gifts").Doc(gift.ID)
+			if gSnap, gErr := tx.Get(recGiftRefs[i]); gErr == nil && gSnap.Exists() {
+				recGiftCounts[i] = readFirestoreInt64(gSnap.Data(), "count")
+			} else if gErr != nil && status.Code(gErr) != codes.NotFound {
+				return gErr
+			}
+
+			// Read recipient's existing Star Fan record for this sender
+			recFanRefs[i] = recRefs[i].Collection("star_fans").Doc(sender.UID)
+			if fSnap, fErr := tx.Get(recFanRefs[i]); fErr == nil && fSnap.Exists() {
+				fData := fSnap.Data()
+				recFanDiamonds[i] = readFirestoreInt64(fData, "totalDiamonds")
+				recFanGifts[i] = readFirestoreInt64(fData, "giftsCount")
+			} else if fErr != nil && status.Code(fErr) != codes.NotFound {
+				return fErr
+			}
 		}
 
 		// 2. ALL WRITES
@@ -405,6 +429,30 @@ func SendPartyGift(c *gin.Context) {
 			}); err != nil {
 				return err
 			}
+
+			// Update Gift Wall count (thumbnail + total count only)
+			if err := tx.Set(recGiftRefs[i], map[string]interface{}{
+				"giftId":    gift.ID,
+				"name":      gift.Name,
+				"imageUrl":  gift.ThumbURL,
+				"count":     recGiftCounts[i] + 1,
+				"updatedAt": now,
+			}, firestore.MergeAll); err != nil {
+				return err
+			}
+
+			// Update Star Fans contributor total diamonds sent by this sender
+			if err := tx.Set(recFanRefs[i], map[string]interface{}{
+				"uid":           sender.UID,
+				"username":      senderName,
+				"avatarUrl":     senderAvatar,
+				"richLevel":     nextRichLevel,
+				"totalDiamonds": recFanDiamonds[i] + gift.Diamonds,
+				"giftsCount":    recFanGifts[i] + 1,
+				"updatedAt":     now,
+			}, firestore.MergeAll); err != nil {
+				return err
+			}
 		}
 
 		nextGiftCoinsTotal := room.GiftCoinsTotal + totalCost
@@ -462,10 +510,7 @@ func SendPartyGift(c *gin.Context) {
 		recipientNames[i] = rec.Username
 	}
 
-	// 1. BROADCAST LIVE GIFT FIRST with RTDB native server timestamp (zero clock skew, instant User A -> User B sync!)
-	// Single overwrite slot `gift_events/current` guarantees:
-	// - Instant interrupt when a 2nd gift is sent
-	// - Exact mid-animation playback sync for users joining mid-gift
+	// 1. BROADCAST LIVE GIFT FIRST with RTDB native server timestamp
 	eventID := generateGiftEventID()
 	giftEventPayload := map[string]interface{}{
 		"eventId":         eventID,
@@ -496,10 +541,9 @@ func SendPartyGift(c *gin.Context) {
 		log.Printf("SendPartyGift RTDB gift_events/current set failed (roomId=%s): %v\n", roomID, err)
 	}
 
-	// 2. Run seat counters, level sync, and chat pushes concurrently (fast & Vercel serverless-safe)
+	// 2. Run seat counters, level sync, and chat pushes concurrently
 	var wg sync.WaitGroup
 
-	// 2A. Atomically increment each recipient's seat giftCount
 	for _, rec := range recipients {
 		targetRec := rec
 		wg.Add(1)
@@ -525,7 +569,6 @@ func SendPartyGift(c *gin.Context) {
 		}()
 	}
 
-	// 2B. Keep RTDB profile snapshot levels in sync
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -541,7 +584,6 @@ func SendPartyGift(c *gin.Context) {
 		_ = roomRTDBRef.Update(ctx, levelUpdates)
 	}()
 
-	// 2C. Push separate gift chat messages for each recipient (using RTDB server timestamp)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
