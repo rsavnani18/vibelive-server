@@ -36,5 +36,18 @@
     "blendMode": "normal",
     "fit": "cover",
     "enabled": true
+  },
+  {
+    "id": "forever_together",
+    "name": "Forever Together",
+    "format": "svga",
+    "thumbUrl": "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/Forever%20Together/file_0000000043548208a29ac37bb4bd22b1.png",
+    "mediaUrl": "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/Forever%20Together/giftqueqiaoxianghui.svga",
+    "soundUrl": "https://ik.imagekit.io/sifi5k0yk6/vibelive/gifts-cdn/Forever%20Together/Sawan%20aaya%20hai%20best%20world%20ringtone%20instrumental%20ringtone%20arijit%20singh%202022%20-%20Ay%20Status%20(mp3cut.net).mp3",
+    "diamonds": 30000,
+    "opacity": 1.0,
+    "blendMode": "normal",
+    "fit": "contain",
+    "enabled": true
   }
 ]
